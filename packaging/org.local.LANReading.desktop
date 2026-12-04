@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LANReading
+Comment=Offline comic, manga, manhwa, and webtoon reader for Linux
+Exec=lanreading
+Icon=org.local.LANReading
+Terminal=false
+Categories=Graphics;Viewer;
+StartupNotify=true

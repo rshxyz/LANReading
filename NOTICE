@@ -1,0 +1,19 @@
+LANReading
+
+The rewrite began in a checkout of YACReader commit 565cb75dd9e72198eb3f6ea101e6b213dd23919a.
+The earlier project was developed by Luis Ángel San Martín Rodríguez and
+contributors and is available at https://github.com/YACReader/yacreader.
+The original source history remains available in the upstream repository.
+
+LANReading is distributed under the GNU General Public License version 3
+only, without warranty. See COPYING.txt for the license terms. Bundled
+third-party material carries its own terms and notices. The Flatpak collects
+the Rust dependencies' notices in the third-party directory beside this file.
+
+Noto Sans JP Regular and Noto Sans KR Regular provide filename glyphs.
+© 2014-2021 Adobe (http://www.adobe.com/).
+The fonts are licensed under SIL Open Font License 1.1. See assets/fonts/OFL.txt
+in the source and noto-sans-cjk/OFL.txt beside this notice in the Flatpak.
+The unmodified fonts come from Noto Sans CJK 2.004 at
+https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/SubsetOTF.
+See assets/fonts/SHA256SUMS for the vendored file checksums.

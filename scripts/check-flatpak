@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")/.." && pwd -P)
+arch=$(flatpak --default-arch)
+bundle=$(realpath "${1:?Usage: scripts/check-flatpak BUNDLE [--wayland-smoke] [--desktop] [--key PUBLIC_KEY]}")
+shift
+desktop=false
+wayland_smoke=false
+install_options=()
+while (($#)); do
+    case "$1" in
+        --desktop) desktop=true; shift ;;
+        --wayland-smoke) wayland_smoke=true; shift ;;
+        --key) install_options+=(--gpg-file="$(realpath "${2:?Missing public key}")"); shift 2 ;;
+        *) printf 'Unknown check option.\n' >&2; exit 2 ;;
+    esac
+done
+
+# The default Flatpak data directory gives the temporary installation the same
+# SELinux context as a normal user installation on Secureblue.
+check_parent=${XDG_DATA_HOME:-$HOME/.local/share}/flatpak
+mkdir -p "$check_parent"
+check_dir=$(mktemp -d "$check_parent/.lanreading-check.XXXXXXXX")
+installation="$check_dir/flatpak"
+documents=()
+home_fixture_dir=
+cleanup() {
+    local document
+    for document in "${documents[@]}"; do
+        if ! flatpak document-unexport --doc-id "$(basename "$(dirname "$document")")" >/dev/null; then
+            printf 'Could not remove the synthetic document grant.\n' >&2
+        fi
+    done
+    if [[ -n $home_fixture_dir ]]; then
+        if [[ -e $home_fixture_dir/comic.cbz ]]; then
+            unlink "$home_fixture_dir/comic.cbz"
+        fi
+        rmdir "$home_fixture_dir"
+    fi
+    rm -rf -- "$check_dir"
+}
+trap cleanup EXIT
+
+use_installed_runtime() {
+    local runtime_id=$1 branch=$2 location
+    location=$(flatpak info --show-location --arch="$arch" "$runtime_id//$branch")
+    mkdir -p "$installation/runtime/$runtime_id/$arch"
+    ln -s "$(dirname "$location")" "$installation/runtime/$runtime_id/$arch/$branch"
+}
+use_installed_runtime org.freedesktop.Platform 26.08
+if $desktop || $wayland_smoke; then
+    while read -r runtime_id branch; do
+        if [[ $runtime_id == org.freedesktop.Platform.GL.* && $branch == 26.08* ]]; then
+            use_installed_runtime "$runtime_id" "$branch"
+        fi
+    done < <(flatpak list --runtime --columns=application,branch | sort -u)
+fi
+
+isolated_flatpak() {
+    FLATPAK_USER_DIR="$installation" flatpak --user "$@"
+}
+isolated_flatpak install --noninteractive --bundle --no-deps --no-related \
+    "${install_options[@]}" "$bundle"
+ref=$(isolated_flatpak list --app --columns=ref)
+app=${ref%%/*}
+isolated_flatpak info --show-metadata "$ref" | "$project/scripts/check-flatpak-permissions" "$app"
+printf 'Packaged permissions passed.\n'
+location=$(isolated_flatpak info --show-location "$ref")
+launcher="$location/files/share/applications/$app.desktop"
+app_name=$(sed -n 's/^Name=//p' "$launcher")
+version=$(python3 - "$location/files/share/metainfo/$app.metainfo.xml" <<'PY'
+from sys import argv
+from xml.etree import ElementTree
+
+print(ElementTree.parse(argv[1]).find("releases/release").attrib["version"])
+PY
+)
+reported=$(isolated_flatpak run --die-with-parent --unset-env=LD_PRELOAD "$ref" --version)
+test "$reported" = "$app_name $version"
+listed=$(isolated_flatpak list --app --columns=version)
+test "$listed" = "$version"
+printf 'The launcher, AppStream metadata, executable, and Flatpak listing agree on the release.\n'
+crates="$location/files/share/licenses/lanreading/third-party/CRATES.txt"
+test -s "$crates"
+cmp "$project/assets/fonts/OFL.txt" "$location/files/share/licenses/lanreading/noto-sans-cjk/OFL.txt"
+if grep -Eq '^(ashpd|zbus) |^pollster 0\.4\.' "$crates"; then
+    printf 'The Flatpak includes a native file picker dependency.\n' >&2
+    exit 1
+fi
+printf 'Packaged dependency list excludes the native picker stack.\n'
+
+library="$check_dir/library"
+mkdir "$library"
+fixture="$library/lanreading-smoke.cbz"
+python3 - "$fixture" <<'PY'
+from pathlib import Path
+import struct
+import sys
+import zipfile
+import zlib
+
+def chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+fixture = Path(sys.argv[1])
+images = fixture.parent / "images"
+images.mkdir()
+with zipfile.ZipFile(fixture, "w", compression=zipfile.ZIP_DEFLATED) as comic:
+    for number, rgb in enumerate((b"\xcf\x42\x35", b"\x25\x78\x44"), 1):
+        image = b"\x89PNG\r\n\x1a\n"
+        image += chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 96, 8, 2, 0, 0, 0))
+        image += chunk(b"IDAT", zlib.compress((b"\0" + rgb * 64) * 96))
+        image += chunk(b"IEND", b"")
+        comic.writestr(f"{number}.png", image)
+        (images / f"{number}.png").write_bytes(image)
+PY
+
+read_mount=(--filesystem="$library:ro")
+
+# Isolate the in-app data even though the temporary installation uses the same app ID.
+check_session='
+    profile=$(mktemp -d)
+    export XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data"
+    export XDG_CACHE_HOME="$profile/cache" XDG_STATE_HOME="$profile/state"
+    mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+    case "$1" in
+        desktop) /app/bin/lanreading ;;
+        no-wayland)
+            unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY
+            status=0
+            output=$(/app/bin/lanreading 2>&1) || status=$?
+            test "$status" = 1
+            test "$output" = "Could not open the reader window. Start LANReading from a Wayland session."
+            ;;
+        wayland)
+            status=0
+            output=$(WAYLAND_DEBUG=client timeout --kill-after=2s 8s /app/bin/lanreading "$2" 2>&1) || status=$?
+            if ! { test "$status" = 124 &&
+                printf "%s\n" "$output" | grep -E "xdg_surface[#@][0-9]+\.configure\(" >/dev/null &&
+                printf "%s\n" "$output" | grep -E "wl_surface[#@][0-9]+\.attach\(wl_buffer" >/dev/null; }; then
+                printf "Wayland startup or frame submission failed (status %s).\n" "$status" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            result=$(/app/bin/lanreading --check "$2")
+            test "$result" = "Verified 2 image pages."
+            ;;
+    esac
+    if [ -n "$(find "$profile" -mindepth 2 -print -quit)" ]; then
+        printf "A default session wrote files to its profile.\n" >&2
+        exit 1
+    fi
+'
+run_session() {
+    local mode=$1 path=$2
+    shift 2
+    isolated_flatpak run --die-with-parent "$@" --command=sh "$ref" \
+        -eu -c "$check_session" sh "$mode" "$path"
+}
+
+allocator=$(
+    for scope in --system --user; do
+        flatpak override "$scope" --show 2>/dev/null || true
+        flatpak override "$scope" --show "$app" 2>/dev/null || true
+    done | sed -n 's/^LD_PRELOAD=//p' | tail -n 1
+)
+allocator_options=()
+if [[ -n $allocator ]]; then
+    # Recreate only the configured allocator grant in the disposable installation.
+    allocator_options=(--filesystem=host-os:ro --env="LD_PRELOAD=$allocator")
+    if ! run_session check "$fixture" "${read_mount[@]}" "${allocator_options[@]}" 2>"$check_dir/allocator.log" \
+        || [[ -s $check_dir/allocator.log ]]; then
+        cat "$check_dir/allocator.log" >&2
+        exit 1
+    fi
+    printf 'Read-only mount and decoder passed with the configured allocator.\n'
+fi
+run_session check "$fixture" "${read_mount[@]}" --unset-env=LD_PRELOAD
+run_session check "$library/images" "${read_mount[@]}" --unset-env=LD_PRELOAD
+printf 'Archive and image folder opened on a read-only mount with LD_PRELOAD unset.\n'
+
+home_fixture_dir=$(mktemp -d "$HOME/.lanreading-flatpak-check.XXXXXXXX")
+cp -- "$fixture" "$home_fixture_dir/comic.cbz"
+run_session check "$home_fixture_dir/comic.cbz" --unset-env=LD_PRELOAD
+isolated_flatpak run --die-with-parent --unset-env=LD_PRELOAD --command=sh "$ref" \
+    -eu -c 'test ! -w "$1"; test ! -w "$1/comic.cbz"; test -w "$XDG_CONFIG_HOME"' \
+    sh "$home_fixture_dir"
+printf 'Default home access is read-only and app configuration is writable.\n'
+run_session check "$home_fixture_dir/comic.cbz" --unset-env=LD_PRELOAD \
+    --nofilesystem=home --filesystem="$home_fixture_dir:ro"
+printf 'A specific read-only folder grant works with the Home grant removed.\n'
+
+if isolated_flatpak run --die-with-parent "${read_mount[@]}" --unset-env=LD_PRELOAD \
+    --command=sh "$ref" -c 'printf test > "$1/write-check"' sh "$library" 2>/dev/null; then
+    printf 'The read-only mount allowed a write.\n' >&2
+    exit 1
+fi
+test ! -e "$library/write-check"
+printf 'Sandbox denied writes to the read-only library.\n'
+
+assert_refused() {
+    local path=$1
+    shift
+    local failure status=0
+    failure=$(isolated_flatpak run --die-with-parent --unset-env=LD_PRELOAD "$@" --command=sh \
+        "$ref" -c 'exec /app/bin/lanreading --check "$1"' sh "$path" 2>&1) || status=$?
+    if [[ $status != 1 || $failure != 'Share the comic or folder with Flatpak as read-only before opening it.' ]]; then
+        printf 'A comic outside a read-only mount was not rejected.\n%s\n' "$failure" >&2
+        exit 1
+    fi
+}
+assert_refused "$fixture" --filesystem="$library:rw"
+assert_refused "$library/images" --filesystem="$library:rw"
+for write_access in --allow-write --forbid-write; do
+    folder=$(flatpak document-export --unique --transient --app="$app" \
+        --allow-read "$write_access" "$library")
+    documents+=("$folder")
+    isolated_flatpak run --die-with-parent --unset-env=LD_PRELOAD --command=sh "$ref" \
+        -eu -c 'test -r "$1"; if test "$2" = --allow-write; then test -w "$1"; else test ! -w "$1"; fi' \
+        sh "$folder/${fixture##*/}" "$write_access"
+    assert_refused "$folder/${fixture##*/}"
+    assert_refused "$folder/images"
+done
+printf 'Writable mounts and both types of document grants were rejected.\n'
+run_session check "$fixture" "${read_mount[@]}" --unset-env=LD_PRELOAD
+printf 'A read-only library remains readable after relaunch.\n'
+
+set +e
+failure=$(systemd-run --user --wait --pipe --quiet --collect \
+    -p NoNewPrivileges=yes -p 'SystemCallFilter=~landlock_create_ruleset' \
+    -p SystemCallErrorNumber=EPERM --setenv="FLATPAK_USER_DIR=$installation" \
+    --setenv=DBUS_SESSION_BUS_ADDRESS --setenv=XDG_RUNTIME_DIR \
+    "$(command -v flatpak)" --user run --die-with-parent "${read_mount[@]}" --unset-env=LD_PRELOAD --command=sh \
+    "$ref" -c 'exec /app/bin/lanreading --check "$1"' sh "$fixture" 2>&1)
+status=$?
+set -e
+if [[ $status != 1 || $failure != 'The isolated comic decoder could not enforce its sandbox.' ]]; then
+    printf 'The installed decoder did not report the expected Landlock failure.\n%s\n' "$failure" >&2
+    exit 1
+fi
+printf 'Installed decoder stops when Landlock setup is denied.\n'
+
+run_session no-wayland "" --unset-env=LD_PRELOAD --nosocket=wayland
+printf 'A missing Wayland session returns a concise error.\n'
+
+if $wayland_smoke; then
+    run_session wayland "$fixture" "${read_mount[@]}" --unset-env=LD_PRELOAD --nodevice=dri
+    printf 'Wayland configured a window and received a frame with DRI disabled.\n'
+fi
+
+if $desktop; then
+    printf 'In the test window, use Open comic. Enter %s, press Go, then click lanreading-smoke.cbz.\n' "$library"
+    printf 'Confirm both pages appear, then close the window.\n'
+    run_session desktop "$fixture" "${read_mount[@]}" --unset-env=LD_PRELOAD
+    read -r -p 'Did the file browser and both pages work? [y/N] ' answer
+    [[ $answer == [yY] ]]
+    if (("${#allocator_options[@]}")); then
+        printf 'Repeat the file browser check with the configured allocator.\n'
+        run_session desktop "$fixture" "${read_mount[@]}" "${allocator_options[@]}"
+        read -r -p 'Did the file browser and both pages work? [y/N] ' answer
+        [[ $answer == [yY] ]]
+    fi
+    printf 'Desktop file browser, reading, and default-session disk checks passed.\n'
+fi

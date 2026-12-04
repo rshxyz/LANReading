@@ -1,0 +1,17 @@
+# LANReading
+
+See `NOTICE` for the project's source history and credits.
+
+- Build and test with Cargo, preferably inside the Freedesktop 26.08 SDK.
+- Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+- Keep core/archive/library code independent of egui.
+- Preserve `COPYING.txt` and upstream attribution.
+- English only. The desktop app runs in Flatpak on Wayland.
+- The Flatpak grants read-only home access. Avoid broader filesystem grants.
+- No runtime network, shell command execution, or telemetry.
+- Default sessions must not write reading history, progress, thumbnails, or page caches.
+- Library persistence requires an explicit user action.
+- Never log filenames, comic titles, or full paths.
+- Enforce stream, image, archive-entry, scan, and cache limits. Do not extract archives to disk.
+- Add meaningful tests for malformed input, privacy state, sorting, and reader navigation.
+- Do not add PDF, EPUB, a server, Comic Vine, or online metadata.

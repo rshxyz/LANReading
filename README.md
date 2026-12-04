@@ -1,0 +1,203 @@
+# LANReading
+
+An offline comic, manga, manhwa, and webtoon reader for Wayland on Linux.
+Open a CBZ or ZIP archive, or a folder of JPEG, PNG, WebP, or BMP pages.
+
+Simple, minimal, auditable, private, and security-minded. Reading stays local, and saving activity to disk is optional.
+
+- **Library** finds archives and image folders in your library and its subfolders. Bundled fonts display Japanese and Korean filenames.
+- **Reader** fits large pages to the window and lets you zoom up to the source resolution, within graphics limits.
+- **Benchmark Reader** compares the source page with two downsamplers and shows their sizes and timings.
+
+## Install the Flatpak
+
+Get `org.local.LANReading.stable.flatpak` from [GitHub Releases](https://github.com/rshxyz/LANReading/releases). The bundle uses Freedesktop 26.08 and requires x86-64 Linux, Wayland, Vulkan, Landlock ABI 6 or newer, and seccomp.
+
+```sh
+flatpak install --user --bundle --or-update ./org.local.LANReading.stable.flatpak
+flatpak run org.local.LANReading//stable
+```
+
+## Session controls and launch options
+
+- **Reader** starts at 100% zoom with your saved fit mode and downsampler. Changes to those three controls last for the session. Comics resume where you left off while the app is open.
+- **Library** and **Benchmark Library** share the current search and folder filter. Search starts blank after a restart.
+- **Benchmark Reader** keeps its place and zoom when you switch views.
+- To open a comic at launch, pass its path after `flatpak run org.local.LANReading//stable`. For cache flags and diagnostic commands, see [Developer launch options](#developer-launch-options).
+
+Click the app name to go back to Library. Drag the title bar or its text buttons to move the window. Double-click the blank area to maximize or restore.
+
+## Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+O | Open a comic |
+| Ctrl+Left / Ctrl+Right | Previous or next comic in the current library results |
+| Left / Right | Turn a page or spread, following manga direction |
+| Page Up / Page Down | Previous or next page or spread |
+| Scroll up / down | Scroll the page. At an edge, scroll twice in the same direction to turn a page. |
+| Home / End | First or last page or spread |
+| + / − / 0 | Zoom in, zoom out, or reset zoom |
+| H | Hide or show Reader and Benchmark bars |
+| F11 / Escape | Toggle fullscreen, reveal bars, or exit fullscreen |
+
+## Settings
+
+Settings are saved as you change them.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Enable thumbnail view | Off | Adds a cover grid and preloads covers while browsing the library. |
+| Save library folders to disk | Off | Keeps your library folders and lets you choose a startup folder. |
+| Save reading positions to disk | Off | Resumes reading across launches. |
+| Show full file path in Reader | Off | Shows the full path in the filename bar. |
+| Load pages at source file resolution | Off | Keeps source dimensions up to the graphics limit. |
+| Hide navigation bar in Reader | Off | Hides the navigation bar in Reader. |
+| Hide Reader controls | Off | Hides the controls above the page. |
+| Hide filename bar | Off | Hides the filename and page details. |
+| Hide benchmark views | Off | Hides Benchmark Library and Benchmark Reader. |
+| Startup fit | Fit page | Choose Fit page, Fit width, or Actual size. |
+| Default downsampler | Lanczos3 | Choose Lanczos3, Triangle, Hermite, Mitchell, or Catmull–Rom. |
+
+### Preferences saved from the toolbars
+
+| Where | What gets saved |
+| --- | --- |
+| Reader | Manga direction, two-page view, fullscreen, hidden bars, and preload. Preload defaults to Full comic. You can turn it off or choose 5, 10, or 20 pages each way. Reader and Benchmark share a 512 MiB texture cache per window. |
+| Library | Startup folder, List or Thumbnails, sort order, and visible columns. The defaults are All folders, List, and Name A–Z, with Name, Library, File size, and Last modified visible. Click a column to sort. |
+| Benchmark Reader | The middle and right downsamplers. They start at Triangle and Lanczos3. |
+
+## Share a folder with Flatpak
+
+The Flatpak grants read-only access to Home, including hidden files. To give it access to just your comic folders, open **LANReading → Filesystem** in Flatseal. Remove `home:ro` from **Other files** and turn off **All user files** if enabled. In **Other files**, add each folder with `:ro` at the end, such as `/path/to/Comics:ro`.
+
+Restart LANReading. **Add library folder** starts at **Locations**, where you can choose your home directory if it is readable or select a shared folder. You can also enter a folder's full path.
+
+## Library data on disk
+
+The Flatpak stores local app data under `~/.var/app/org.local.LANReading/`.
+
+| Data | Path under that directory |
+| --- | --- |
+| Settings | `config/lanreading/settings.json` |
+| Saved library folders | `data/lanreading/library.json` |
+| Saved comic paths and page numbers | `data/lanreading/progress.json` |
+
+Saving folders and positions is opt-in. Turning off a save option removes its file. **Clear saved data** removes both files, resets privacy and the startup folder, and switches the library to List. **Forget** removes a folder from the library and its saved list.
+
+Pages, thumbnails, and comparisons stay in memory. LANReading creates no log files.
+
+### Settings file reference
+
+Dotted names describe nested keys in `settings.json`. Omitted keys use the defaults below. If the file contains an unknown key or an invalid value, LANReading reports an error, starts with defaults, and leaves the file intact.
+
+| Key | Default | Accepted values |
+| --- | --- | --- |
+| `privacy.remember_library` | `false` | `true` saves library folders across launches, `false` keeps them for the session |
+| `privacy.remember_reading_position` | `false` | `true` saves reading positions across launches, `false` keeps them for the session |
+| `privacy.thumbnail_view_enabled` | `false` | `true` enables the thumbnail view, `false` disables it |
+| `privacy.show_full_path` | `false` | `true` shows the full path, `false` shows the filename |
+| `reader.source_sizing` | `false` | `true` keeps source resolution within graphics limits, `false` sizes pages for the viewport |
+| `reader.hidden_bars.navigation` | `false` | `true` hides the navigation bar, `false` shows it |
+| `reader.hidden_bars.reader` | `false` | `true` hides the Reader controls, `false` shows them |
+| `reader.hidden_bars.filename` | `false` | `true` hides the filename bar, `false` shows it |
+| `reader.manga` | `false` | `true` reads right to left, `false` reads left to right |
+| `reader.two_pages` | `false` | `true` shows spreads, `false` shows one page |
+| `reader.fullscreen` | `false` | `true` starts Reader fullscreen, `false` starts it windowed |
+| `reader.fit` | `"page"` | `"page"`, `"width"`, `"actual"` |
+| `reader.preload` | `"entire_comic"` | `"off"`, `"five"`, `"ten"`, `"twenty"`, `"entire_comic"` |
+| `reader.scaler` | `"lanczos3"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
+| `library.startup_folder` | `null` | `null` for All folders or an absolute path to a saved library folder or subfolder |
+| `library.view` | `"list"` | `"list"` or `"thumbnails"`. Thumbnails require **Enable thumbnail view**. |
+| `library.columns` | `["name", "library", "size", "last_modified"]` | Array of visible column IDs chosen from `"name"`, `"library"`, `"size"`, and `"last_modified"`. `[]` uses all four columns. |
+| `library.sort` | `"name"` | `"name"`, `"name_descending"`, `"library"`, `"library_descending"`, `"smallest"`, `"largest"`, `"modified_newest"`, `"modified_oldest"` |
+| `benchmark.disabled` | `false` | `true` hides both benchmark tabs, `false` shows them |
+| `benchmark.middle` | `"triangle"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
+| `benchmark.right` | `"lanczos3"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
+
+LANReading manages `privacy.pending_cleanup` for library and progress files
+awaiting deletion. Its values are `"library"` and `"progress"`. The key is
+omitted when empty.
+
+## Security review
+
+- Flatpak grants Wayland, graphics devices, and read-only Home access. LANReading requires read-only mounts for comics and libraries. The in-app picker uses existing grants, and saved library roots reopen without following symlinks.
+- The separate decoder accepts read-only regular files and requires Landlock ABI 6 and seccomp. It enforces archive, image, and memory limits. Both processes disable core dumps.
+- Optional saves use private files and atomic writes. A settings lock and per-file revisions guard against stale writes from other windows. The decoder uses the allocator configured through `LD_PRELOAD` when present.
+- Archive pages decode in memory. The Flatpak has no network permission. The Linux AT-SPI screen-reader integration was removed.
+
+To narrow the Home grant from a terminal, run the following.
+
+```sh
+flatpak override --user --nofilesystem=home --filesystem="$HOME/Comics:ro" org.local.LANReading
+```
+
+To report a vulnerability, see the [Security policy](SECURITY.md).
+
+## Architecture
+
+```mermaid
+flowchart TD
+    files["Comic archives and image folders"]
+    display["Wayland display"]
+    subgraph flatpak["LANReading Flatpak"]
+        library["Library, picker, and comic loader"]
+        reader["Reader and Benchmark · egui and in-memory caches"]
+        decoder["Decoder subprocess · archive parsing, image decoding, CPU downsampling"]
+        renderer["wgpu · Vulkan"]
+        storage["App-private JSON · settings, optional library and progress"]
+        library -->|Selected comic| reader
+        reader -->|Read-only file descriptors and requests| decoder
+        decoder -->|RGBA pixels| reader
+        reader -->|Textures| renderer
+        reader <-->|Load and save| storage
+    end
+    files -->|Read-only mounts| library
+    renderer --> display
+```
+
+The main process sends opened file descriptors over a local Unix socket. The decoder runs under Landlock and seccomp, and the main process validates its replies before uploading textures. [Library](src/library.rs) · [Comic loader](src/comic.rs) · [Desktop](src/desktop.rs) · [Decoder](src/decoder.rs) · [Storage](src/state.rs)
+
+## Developer launch options
+
+wgpu renders the egui interface with Vulkan. The CPU decodes and downsamples pages. The Flatpak disables Mesa’s shader disk cache. Library and Benchmark Library share an in-memory cache of up to 300 covers. Preloading continues while the window is covered.
+
+| Option | Action |
+| --- | --- |
+| `--native-cache` / `--viewport-cache` | Use source-resolution or viewport-sized textures for this launch. |
+| `--check COMIC_OR_IMAGE_FOLDER` | Check that all pages decode. |
+| `--benchmark-cache roundtrip COMIC` / `--benchmark-cache jumps COMIC` | Print cache timings as CSV. |
+| `--version` / `--help` | Print the version or usage. |
+
+## Build and test
+
+Use Rust 1.95 or newer, Python 3, and Freedesktop SDK and Platform 26.08.
+
+```sh
+flatpak install --user flathub org.freedesktop.Sdk//26.08 org.freedesktop.Platform//26.08
+cargo fetch --locked
+scripts/sdk-cargo fmt --check
+scripts/sdk-cargo clippy --offline --locked --all-targets -- -D warnings
+scripts/sdk-cargo test --offline --locked
+```
+
+### Installed Flatpak checks
+
+Run `scripts/build-flatpak` to build `dist/org.local.LANReading.stable.flatpak` locally.
+Run `scripts/check-flatpak BUNDLE` to verify permissions, the decoder, and a fresh profile in a disposable installation. Add `--wayland-smoke` for an automated software Vulkan check or `--desktop` to try the picker and reader yourself.
+
+### Prepare a GitHub release
+
+The **Verify Flatpak** workflow builds and tests the Stable bundle from a clean checkout. Tag and manual runs save a downloadable artifact. To build locally, run `scripts/build-flatpak --release` from the release commit on a host that supports Flatpak’s sandboxed icon validator.
+
+The output is in `dist/release-<commit>-<arch>/`. Run `sha256sum --check SHA256SUMS` there and use `scripts/check-flatpak BUNDLE --desktop` on Secureblue. Attach the bundle, checksums, compiler version, build information, and crate inventory to the matching GitHub release tag.
+
+To sign a Flatpak remote, pass a GPG fingerprint to `scripts/build-flatpak --release`. For a future store submission, see the [Flathub submission guide](https://docs.flathub.org/docs/for-app-authors/submission).
+
+### Dependency maintenance
+
+Run `scripts/check-dependencies` weekly and before release. Review security findings promptly and routine updates monthly. Verify dependency changes against the installed Flatpak.
+
+For library benchmarks and contribution notes, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+GPL-3.0-only. See [COPYING.txt](COPYING.txt), [NOTICE](NOTICE), and [CHANGELOG.md](CHANGELOG.md).

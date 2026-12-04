@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+rust_prefix=${LANREADING_RUST_PREFIX:-$(dirname "$PWD")/.toolchains}
+if [[ -x "$rust_prefix/cargo/bin/cargo" ]]; then
+    export CARGO_HOME="$rust_prefix/cargo" RUSTUP_HOME="$rust_prefix/rustup"
+    export PATH="$CARGO_HOME/bin:$PATH"
+fi
+
+arch=$(uname -m)
+status=0
+cargo audit --target-os linux --target-arch "$arch" --deny unsound --deny yanked || status=$?
+cargo update --dry-run --verbose || status=$?
+exit "$status"

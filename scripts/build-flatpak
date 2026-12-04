@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")/.." && pwd -P)
+cd "$project"
+app=org.local.LANReading
+branch=stable
+runtime=26.08
+arch=$(flatpak --default-arch)
+output="$project/dist"
+sign_options=()
+bundle_options=()
+bundle_options+=(--runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo)
+cargo_options=(--offline --locked --features flatpak)
+release=false
+
+usage() {
+    printf 'Usage: scripts/build-flatpak [--release [GPG_FINGERPRINT]]\n' >&2
+    exit 2
+}
+
+if [[ $# -ge 1 && $1 == --release ]]; then
+    if [[ $# -gt 2 || ( $# == 2 && ! $2 =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ) ]]; then
+        usage
+    fi
+    release=true
+    fingerprint=${2:-}
+    if [[ -n $(git status --porcelain) ]]; then
+        printf 'A public release requires a clean Git checkout.\n' >&2
+        exit 1
+    fi
+    revision=$(git rev-parse HEAD)
+    output="$output/release-$revision-$arch"
+    if [[ -e $output ]]; then
+        printf 'Release output already exists.\n' >&2
+        exit 1
+    fi
+elif [[ $# != 0 ]]; then
+    usage
+fi
+staging=$(mktemp -d "$project/.flatpak-build.XXXXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+export LANREADING_REMAP_BUILD_PATHS=1
+if $release; then
+    platform_ref="org.freedesktop.Platform/$arch/$runtime"
+    sdk_ref="org.freedesktop.Sdk/$arch/$runtime"
+    platform_commit=$(flatpak info --show-commit "$platform_ref")
+    export LANREADING_SDK_COMMIT
+    LANREADING_SDK_COMMIT=$(flatpak info --show-commit "$sdk_ref")
+    export LANREADING_TARGET_DIR="$staging/target"
+    mkdir "$staging/release"
+    rustc_version=$(scripts/sdk-cargo --rustc-version)
+    version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+else
+    export LANREADING_TARGET_DIR="${LANREADING_TARGET_DIR:-$project/target/flatpak}"
+fi
+if [[ -n ${fingerprint:-} ]]; then
+    fingerprint=${fingerprint^^}
+    sign_options=(--gpg-sign="$fingerprint")
+    if [[ -n ${GNUPGHOME:-} ]]; then
+        sign_options+=(--gpg-homedir="$GNUPGHOME")
+    fi
+    public_key="$staging/release/flatpak-public.gpg"
+    gpg --batch --export "$fingerprint" > "$public_key"
+    if [[ ! -s $public_key ]]; then
+        printf 'The release public key was not found.\n' >&2
+        exit 1
+    fi
+    bundle_options+=(--gpg-keys="$public_key")
+fi
+
+(cd assets/fonts && sha256sum --strict --check SHA256SUMS)
+scripts/sdk-cargo build "${cargo_options[@]}" --release
+binary_dir="$LANREADING_TARGET_DIR/release"
+if $release && LC_ALL=C grep -aqE '/((var/)?home|Users)/[[:alnum:]_.-]+/' \
+    "$binary_dir/lanreading" "$binary_dir/lanreading-decoder"; then
+    printf 'A release executable contains a home-directory path.\n' >&2
+    exit 1
+fi
+flatpak build-init "$staging/app" "$app" org.freedesktop.Sdk org.freedesktop.Platform "$runtime"
+install -Dm755 "$binary_dir/lanreading" "$staging/app/files/bin/lanreading"
+install -Dm755 "$binary_dir/lanreading-decoder" "$staging/app/files/bin/lanreading-decoder"
+for pair in desktop:applications metainfo.xml:metainfo; do
+    extension=${pair%:*}
+    destination="$staging/app/files/share/${pair#*:}/$app.$extension"
+    install -Dm644 "packaging/$app.$extension" "$destination"
+done
+# Flatpak reads the installed version from the compressed catalog.
+python3 - "$app" "$staging/app/files/share" <<'PY'
+import gzip
+import sys
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+app, share = sys.argv[1], Path(sys.argv[2])
+catalog = ET.Element("components", {"version": "1.0", "origin": "flatpak"})
+catalog.append(ET.parse(share / "metainfo" / f"{app}.metainfo.xml").getroot())
+destination = share / "app-info/xmls" / f"{app}.xml.gz"
+destination.parent.mkdir(parents=True)
+data = ET.tostring(catalog, encoding="utf-8", xml_declaration=True)
+destination.write_bytes(gzip.compress(data, mtime=0))
+PY
+install -Dm644 packaging/org.local.LANReading.svg "$staging/app/files/share/icons/hicolor/scalable/apps/$app.svg"
+install -Dm644 COPYING.txt "$staging/app/files/share/licenses/lanreading/COPYING.txt"
+install -Dm644 NOTICE "$staging/app/files/share/licenses/lanreading/NOTICE"
+install -Dm644 assets/fonts/OFL.txt "$staging/app/files/share/licenses/lanreading/noto-sans-cjk/OFL.txt"
+scripts/sdk-cargo tree "${cargo_options[@]}" --target "$arch-unknown-linux-gnu" \
+    -e normal --prefix none --format '{p}' > "$staging/dependencies.txt"
+scripts/sdk-cargo metadata "${cargo_options[@]}" --format-version 1 \
+    --filter-platform "$arch-unknown-linux-gnu" \
+    | python3 scripts/package-licenses.py "$staging/dependencies.txt" \
+        "$staging/app/files/share/licenses/lanreading/third-party"
+flatpak build-finish --no-inherit-permissions --socket=wayland --device=dri --filesystem=home:ro \
+    --env=MESA_SHADER_CACHE_DISABLE=true \
+    --command=lanreading "$staging/app"
+"$project/scripts/check-flatpak-permissions" "$app" < "$staging/app/metadata"
+export_args=(--arch="$arch" "${sign_options[@]}" "$staging/repo" "$staging/app" "$branch")
+if flatpak build-export "${export_args[@]}" > "$staging/export.log" 2>&1; then
+    cat "$staging/export.log"
+elif ! $release && grep -Fq 'flatpak-validate-icon: Permission denied' "$staging/export.log"; then
+    # Some SELinux policies block the nested icon validator. Only this
+    # build-time check of the repository's own icon runs outside its sandbox.
+    printf 'Validating the local icon without the nested build sandbox.\n'
+    flatpak build-export --disable-sandbox "${export_args[@]}"
+else
+    cat "$staging/export.log" >&2
+    exit 1
+fi
+bundle="$app.$branch.flatpak"
+if $release; then
+    if [[ -n $fingerprint ]]; then
+        flatpak build-update-repo "${sign_options[@]}" --title='LANReading' --default-branch="$branch" \
+            --gpg-import="$public_key" "$staging/repo"
+    fi
+    flatpak build-bundle --arch="$arch" "${bundle_options[@]}" \
+        "$staging/repo" "$staging/release/$bundle" "$app" "$branch"
+    flatpak_commit=$(ostree --repo="$staging/repo" rev-parse "app/$app/$arch/$branch")
+    lock_digest=$(sha256sum Cargo.lock)
+    if [[ $(git rev-parse HEAD) != "$revision" || -n $(git status --porcelain) ]]; then
+        printf 'The Git checkout changed while building the release.\n' >&2
+        exit 1
+    fi
+    cat > "$staging/release/build-info.txt" <<EOF
+source=$revision
+version=$version
+sdk=$sdk_ref
+sdk_commit=$LANREADING_SDK_COMMIT
+runtime=$platform_ref
+runtime_commit=$platform_commit
+flatpak_commit=$flatpak_commit
+cargo_lock_sha256=${lock_digest%% *}
+EOF
+    cp -- "$staging/app/files/share/licenses/lanreading/third-party/CRATES.txt" \
+        "$staging/release/runtime-crates.txt"
+    printf '%s\n' "$rustc_version" > "$staging/release/rustc-version.txt"
+    checksum_files=("$bundle" build-info.txt runtime-crates.txt rustc-version.txt)
+    if [[ -n $fingerprint ]]; then
+        printf 'signing_fingerprint=%s\n' "$fingerprint" >> "$staging/release/build-info.txt"
+        checksum_files+=(flatpak-public.gpg)
+        mv -- "$staging/repo" "$staging/release/repo"
+    fi
+    (
+        cd "$staging/release"
+        sha256sum "${checksum_files[@]}" > SHA256SUMS
+        if [[ -n $fingerprint ]]; then
+            gpg --armor --local-user "$fingerprint" --detach-sign SHA256SUMS
+        fi
+    )
+    mkdir -p "$project/dist"
+    mv -T -- "$staging/release" "$output"
+    printf 'Release candidate saved to %s\n' "$output"
+else
+    flatpak build-bundle --arch="$arch" "${bundle_options[@]}" \
+        "$staging/repo" "$staging/$bundle" "$app" "$branch"
+    mkdir -p "$output"
+    mv -- "$staging/$bundle" "$output/$bundle"
+fi

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+app=org.local.LANReading
+if [[ ${1:-$app} != "$app" ]]; then
+    printf 'Unexpected Flatpak application ID.\n' >&2
+    exit 1
+fi
+arch=$(flatpak --default-arch)
+expected="[Application]
+name=$app
+runtime=org.freedesktop.Platform/$arch/26.08
+sdk=org.freedesktop.Sdk/$arch/26.08
+command=lanreading
+
+[Context]
+sockets=wayland;
+devices=dri;
+filesystems=home:ro;
+
+[Environment]
+MESA_SHADER_CACHE_DISABLE=true"
+
+if [[ $(cat) != "$expected" ]]; then
+    printf 'Flatpak metadata differs from the expected permissions and environment.\n' >&2
+    exit 1
+fi

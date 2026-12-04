@@ -1,0 +1,50 @@
+[package]
+name = "lanreading"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-only"
+description = "Offline comic, manga, manhwa, and webtoon reader for Linux"
+publish = false
+default-run = "lanreading"
+
+[features]
+flatpak = []
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wayland", "wgpu_no_default_features"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+landlock = "0.4.8"
+libc = "0.2"
+rawzip = "0.5.3"
+rustix = { version = "1", features = ["fs", "net", "process", "rand"] }
+seccompiler = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+# Enable only the Vulkan backend of the wgpu renderer used by eframe.
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[dev-dependencies]
+# Write test fixtures independently of the production reader.
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+
+[[bench]]
+name = "library_scale"
+harness = false

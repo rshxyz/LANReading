@@ -1,0 +1,277 @@
+use crate::{
+    Error, Result,
+    comic::{
+        MAX_ARCHIVE_ENTRIES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES,
+        PageRaster, RasterTarget, natural_cmp, scale_to_fit, visible_image,
+    },
+    decoder::DecoderLimit,
+};
+use flate2::read::DeflateDecoder;
+use image::{ImageError, ImageFormat, ImageReader, error::LimitErrorKind};
+use rawzip::{
+    CompressionMethod, EntryFlags, FileReader, ZipArchive, ZipArchiveEntryWayfinder, ZipLocator,
+};
+use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{self, Cursor, Read},
+};
+
+const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_COMPRESSED_PAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(super) struct Archive {
+    archive: ZipArchive<FileReader>,
+    pages: Vec<Member>,
+}
+
+struct Member {
+    name: Vec<u8>,
+    wayfinder: ZipArchiveEntryWayfinder,
+    method: CompressionMethod,
+    flags: EntryFlags,
+    crc: u32,
+}
+
+impl Archive {
+    pub(super) fn open(file: File) -> Result<Self> {
+        let size = regular_size(&file)?;
+        // All ZIP record lengths are at most three u16-sized fields plus the fixed header.
+        let mut buffer = vec![0; 3 * usize::from(u16::MAX) + 46];
+        let archive = ZipLocator::new()
+            .locate_in_reader(FileReader::from(file), &mut buffer, size)
+            .map_err(|_| Error::Archive)?;
+        let declared_count = archive.entries_hint();
+        let metadata_bytes = archive
+            .eocd_offset()
+            .checked_sub(archive.directory_offset())
+            .ok_or(Error::Archive)?;
+        if declared_count > MAX_ARCHIVE_ENTRIES as u64 {
+            return Err(DecoderLimit::ArchiveEntries.into());
+        }
+        if metadata_bytes > MAX_METADATA_BYTES {
+            return Err(DecoderLimit::ArchiveIndex.into());
+        }
+
+        // rawzip walks headers with the same fixed buffer. Both the declared and
+        // actual count are checked before storing an entry.
+        let mut names = BTreeSet::new();
+        let mut pages = Vec::new();
+        let mut entries = archive.entries(&mut buffer);
+        let mut count = 0;
+        while let Some(entry) = entries.next_entry().map_err(|_| Error::Archive)? {
+            count += 1;
+            if count > declared_count {
+                return Err(Error::Archive);
+            }
+            let path = entry.file_path();
+            let name = path.as_ref();
+            if !safe_name(name) || entry.mode().is_symlink() {
+                return Err(Error::UnsafePath);
+            }
+            if !names.insert(name.to_vec()) {
+                return Err(Error::Archive);
+            }
+            if entry.is_dir() || !visible_image(&String::from_utf8_lossy(name)) {
+                continue;
+            }
+            if pages.len() == MAX_PAGES {
+                return Err(DecoderLimit::PageCount.into());
+            }
+            if entry.uncompressed_size_hint() > MAX_PAGE_BYTES {
+                return Err(DecoderLimit::PageBytes.into());
+            }
+            if entry.compressed_size_hint() > MAX_COMPRESSED_PAGE_BYTES {
+                return Err(DecoderLimit::CompressedPageBytes.into());
+            }
+            let method = entry.compression_method();
+            let flags = entry.flags();
+            if flags.is_encrypted()
+                || !matches!(
+                    method,
+                    CompressionMethod::STORE | CompressionMethod::DEFLATE
+                )
+                || entry.local_header_offset() >= archive.directory_offset()
+            {
+                return Err(Error::Archive);
+            }
+            pages.push(Member {
+                name: name.to_vec(),
+                wayfinder: entry.wayfinder(),
+                method,
+                flags,
+                crc: entry.crc32(),
+            });
+        }
+        if count != declared_count {
+            return Err(Error::Archive);
+        }
+        if pages.is_empty() {
+            return Err(Error::Empty);
+        }
+        pages.sort_by(|a, b| {
+            natural_cmp(
+                &String::from_utf8_lossy(&a.name),
+                &String::from_utf8_lossy(&b.name),
+            )
+            .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(Self { archive, pages })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub(super) fn read_page(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
+        let page = self.pages.get(index).ok_or(Error::Empty)?;
+        let entry = self
+            .archive
+            .get_entry(page.wayfinder)
+            .map_err(|_| Error::Archive)?;
+        if entry.compressed_data_range().1 > self.archive.directory_offset() {
+            return Err(Error::Archive);
+        }
+        let mut buffer = vec![0; 2 * usize::from(u16::MAX)];
+        let local = entry
+            .local_header(&mut buffer)
+            .map_err(|_| Error::Archive)?;
+        if local.file_path().as_ref() != page.name
+            || local.flags() != page.flags
+            || local.compression_method() != page.method
+            || (!page.flags.has_data_descriptor()
+                && (local.crc32() != page.crc
+                    || local.compressed_size_hint() != page.wayfinder.compressed_size_hint()
+                    || local.uncompressed_size_hint() != page.wayfinder.uncompressed_size_hint()))
+        {
+            return Err(Error::Archive);
+        }
+        let bytes = match page.method {
+            CompressionMethod::STORE => bounded_read(entry.verifying_reader(entry.reader())),
+            CompressionMethod::DEFLATE => {
+                bounded_read(entry.verifying_reader(DeflateDecoder::new(entry.reader())))
+            }
+            _ => return Err(Error::Archive),
+        }
+        .map_err(|error| match error {
+            Error::Io(_) => Error::Archive,
+            other => other,
+        })?;
+        decode(&bytes, target)
+    }
+}
+
+fn safe_name(name: &[u8]) -> bool {
+    let trimmed = name.strip_suffix(b"/").unwrap_or(name);
+    !trimmed.is_empty()
+        && !trimmed.iter().any(|&b| matches!(b, 0 | b'\\' | b':'))
+        && trimmed
+            .split(|&b| b == b'/')
+            .all(|part| !matches!(part, b"" | b"." | b".."))
+}
+
+fn regular_size(file: &File) -> Result<u64> {
+    let flags = fcntl_getfl(file).map_err(io::Error::from)?;
+    let stat = fstat(file).map_err(io::Error::from)?;
+    if flags.intersection(OFlags::RWMODE | OFlags::PATH) != OFlags::RDONLY
+        || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+    {
+        return Err(Error::UnsafePath);
+    }
+    u64::try_from(stat.st_size).map_err(|_| Error::UnsafePath)
+}
+
+pub(super) fn read_image(file: File, target: RasterTarget) -> Result<PageRaster> {
+    if regular_size(&file)? > MAX_PAGE_BYTES {
+        return Err(DecoderLimit::PageBytes.into());
+    }
+    let bytes = bounded_read(file)?;
+    decode(&bytes, target)
+}
+
+fn bounded_read(reader: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PAGE_BYTES {
+        return Err(DecoderLimit::PageBytes.into());
+    }
+    Ok(bytes)
+}
+
+fn reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| Error::Image)?;
+    if !matches!(
+        reader.format(),
+        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Bmp)
+    ) {
+        return Err(Error::Image);
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+fn decode(bytes: &[u8], target: RasterTarget) -> Result<PageRaster> {
+    let (width, height) = reader(bytes)?.into_dimensions().map_err(image_error)?;
+    if width == 0 || height == 0 {
+        return Err(Error::Image);
+    }
+    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Err(DecoderLimit::ImageSide.into());
+    }
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return Err(DecoderLimit::ImagePixels.into());
+    }
+    let original = [width, height];
+    let bounds = target.bounds_for(original);
+    let image = reader(bytes)?.decode().map_err(image_error)?.to_rgba8();
+    let (pixels, downsampler) = scale_to_fit(image, bounds, target.scaler_for(original));
+    Ok(PageRaster {
+        pixels,
+        original,
+        downsampler,
+    })
+}
+
+fn image_error(error: ImageError) -> Error {
+    match error {
+        ImageError::Limits(limit) if limit.kind() == LimitErrorKind::InsufficientMemory => {
+            DecoderLimit::ImageMemory.into()
+        }
+        ImageError::Limits(limit) if limit.kind() == LimitErrorKind::DimensionError => {
+            DecoderLimit::ImageSide.into()
+        }
+        _ => Error::Image,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_read_only_regular_file_descriptors() {
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let path = directory.path().join("page");
+        std::fs::write(&path, b"page").expect("write fixture");
+        let read_only = File::open(&path).expect("open read-only fixture");
+        assert_eq!(regular_size(&read_only).expect("regular file size"), 4);
+
+        for mode in [OFlags::RDWR, OFlags::WRONLY, OFlags::PATH] {
+            let descriptor = rustix::fs::open(&path, mode, rustix::fs::Mode::empty())
+                .expect("open fixture with unsuitable flags");
+            assert!(matches!(
+                regular_size(&File::from(descriptor)),
+                Err(Error::UnsafePath)
+            ));
+        }
+        let directory = File::open(directory.path()).expect("open directory");
+        assert!(matches!(regular_size(&directory), Err(Error::UnsafePath)));
+    }
+}

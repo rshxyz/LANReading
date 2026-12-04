@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.local.LANReading</id>
+  <name>LANReading</name>
+  <summary>Offline comic, manga, manhwa, and webtoon reader for Linux</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="org.local.lanreading">
+    <name>LANReading contributors</name>
+  </developer>
+  <description>
+    <p>Read local comics, manga, manhwa, and webtoons from CBZ and ZIP archives or image folders. Read one or two pages at a time, switch to right-to-left reading, and browse a local library sorted by name, size, or last modified time.</p>
+    <p>The reader works offline and decodes pages in a sandboxed process. Choose library folders from locations shared with the Flatpak as read-only. Saving library folders and reading positions is optional. Cover thumbnails stay in memory.</p>
+  </description>
+  <url type="homepage">https://github.com/rshxyz/LANReading</url>
+  <url type="bugtracker">https://github.com/rshxyz/LANReading/issues</url>
+  <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
+  <supports><control>pointing</control><control>keyboard</control></supports>
+  <releases>
+    <release version="1.0.0" date="2026-12-03">
+      <description><p>First public release of the offline reader for CBZ and ZIP archives and image folders. Includes a read-only library browser, optional saved folders and reading positions, and Vulkan rendering on Wayland.</p></description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -1,0 +1,357 @@
+use crate::{Error, Result, decoder::Worker};
+use image::RgbaImage;
+use rustix::{
+    fd::AsFd,
+    fs::{CWD, Dir, FileType, Mode, OFlags, ResolveFlags, openat, openat2},
+    io::Errno,
+};
+use std::{
+    cmp::Ordering,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+};
+
+pub const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+pub const MAX_IMAGE_SIDE: u32 = 32_768;
+pub const MAX_ARCHIVE_ENTRIES: usize = 20_000;
+pub const MAX_PAGES: usize = 10_000;
+
+mod scale;
+pub use scale::Scaler;
+
+pub struct PageRaster {
+    pub pixels: RgbaImage,
+    pub original: [u32; 2],
+    pub downsampler: Option<Scaler>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasterTarget {
+    Fit([u32; 2]),
+    Viewport {
+        bounds: [u32; 2],
+        max_side: u32,
+        scaler: Scaler,
+    },
+}
+
+impl RasterTarget {
+    pub(crate) fn valid(self) -> bool {
+        let side_valid = |value| (1..=MAX_IMAGE_SIDE).contains(&value);
+        match self {
+            Self::Fit(bounds) => bounds.into_iter().all(side_valid),
+            Self::Viewport {
+                bounds, max_side, ..
+            } => {
+                side_valid(max_side)
+                    && bounds
+                        .into_iter()
+                        .all(|value| (1..=max_side).contains(&value))
+            }
+        }
+    }
+
+    pub fn bounds_for(self, [width, height]: [u32; 2]) -> [u32; 2] {
+        let tall_strip = height / width.max(1) >= 3;
+        match self {
+            Self::Viewport { max_side, .. } if tall_strip => [max_side; 2],
+            Self::Fit(bounds) | Self::Viewport { bounds, .. } => bounds,
+        }
+    }
+
+    pub fn scaler_for(self, original: [u32; 2]) -> Scaler {
+        match self {
+            Self::Viewport {
+                max_side, scaler, ..
+            } if self.bounds_for(original) != [max_side; 2] => scaler,
+            _ => Scaler::Triangle,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Source {
+    Folder {
+        directory: File,
+        pages: Vec<OsString>,
+        executable: PathBuf,
+        worker: Mutex<Option<Worker>>,
+    },
+    Archive(Mutex<Worker>),
+}
+
+#[derive(Debug)]
+pub struct Comic {
+    pub path: PathBuf,
+    count: usize,
+    source: Source,
+}
+
+pub(crate) fn default_decoder() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("lanreading-decoder"))
+}
+
+pub fn image_path(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "bmp"
+    )
+}
+
+pub fn archive_path(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "cbz" | "zip")
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn visible_image(name: &str) -> bool {
+    image_path(Path::new(name))
+        && !name
+            .split('/')
+            .any(|p| p.starts_with('.') || p == "__MACOSX")
+}
+
+impl Comic {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_decoder(path, &default_decoder()?)
+    }
+
+    pub fn open_with_decoder(path: &Path, executable: &Path) -> Result<Self> {
+        let file = open_at(rustix::fs::CWD, path, FILE_FLAGS)?;
+        Self::from_file(canonical_identity(path, &file)?, file, executable)
+    }
+
+    pub(crate) fn open_in_library(root: &Path, path: &Path, executable: &Path) -> Result<Self> {
+        let relative = path.strip_prefix(root).map_err(|_| Error::UnsafePath)?;
+        let mut directory = reopen_library_root(root)?;
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                return Err(Error::UnsafePath);
+            };
+            if components.peek().is_none() {
+                let file = open_at(&directory, Path::new(name), FILE_FLAGS)?;
+                return Self::from_file(path.to_path_buf(), file, executable);
+            }
+            directory = open_at(&directory, Path::new(name), DIRECTORY_FLAGS)?;
+        }
+        Self::from_file(path.to_path_buf(), directory, executable)
+    }
+
+    fn from_file(path: PathBuf, file: File, executable: &Path) -> Result<Self> {
+        let metadata = file.metadata()?;
+        let (source, count) = if metadata.is_dir() {
+            let mut pages = Vec::new();
+            let entries = Dir::read_from(&file).map_err(io::Error::from)?;
+            for (count, entry) in entries.enumerate() {
+                if count >= MAX_ARCHIVE_ENTRIES {
+                    return Err(Error::Limit("too many folder entries"));
+                }
+                let entry = entry.map_err(io::Error::from)?;
+                let name = OsStr::from_bytes(entry.file_name().to_bytes());
+                if matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown)
+                    && visible_image(&name.to_string_lossy())
+                {
+                    if pages.len() == MAX_PAGES {
+                        return Err(Error::Limit("more than 10,000 pages"));
+                    }
+                    pages.push(name.to_owned());
+                }
+            }
+            if pages.is_empty() {
+                return Err(Error::Empty);
+            }
+            pages.sort_by(|a, b| {
+                natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()).then_with(|| a.cmp(b))
+            });
+            let count = pages.len();
+            (
+                Source::Folder {
+                    directory: file,
+                    pages,
+                    executable: executable.to_path_buf(),
+                    worker: Mutex::new(None),
+                },
+                count,
+            )
+        } else if metadata.is_file() && archive_path(&path) {
+            let mut worker = Worker::start(executable)?;
+            let count = worker.open_archive(&file)?;
+            (Source::Archive(Mutex::new(worker)), count)
+        } else {
+            return Err(Error::Unsupported);
+        };
+        Ok(Self {
+            path,
+            count,
+            source,
+        })
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.count
+    }
+
+    pub fn read_page(&self, index: usize) -> Result<RgbaImage> {
+        self.read_page_fitted(index, [MAX_IMAGE_SIDE; 2])
+            .map(|page| page.pixels)
+    }
+
+    pub fn read_page_fitted(&self, index: usize, bounds: [u32; 2]) -> Result<PageRaster> {
+        self.read_page_raster(index, RasterTarget::Fit(bounds))
+    }
+
+    pub fn read_page_raster(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
+        if index >= self.count {
+            return Err(Error::Empty);
+        }
+        if !target.valid() {
+            return Err(Error::Limit("invalid page raster bounds"));
+        }
+        match &self.source {
+            Source::Folder {
+                directory,
+                pages,
+                executable,
+                worker,
+            } => {
+                let file = open_at(directory, Path::new(&pages[index]), FILE_FLAGS)?;
+                if !file.metadata()?.is_file() {
+                    return Err(Error::UnsafePath);
+                }
+                let mut worker = worker.lock().map_err(|_| Error::Worker)?;
+                if worker.is_none() {
+                    *worker = Some(Worker::start(executable)?);
+                }
+                let result = worker
+                    .as_mut()
+                    .ok_or(Error::Worker)?
+                    .image_file(&file, target);
+                if matches!(result, Err(Error::DecoderReply)) {
+                    *worker = None;
+                }
+                result
+            }
+            Source::Archive(worker) => worker
+                .lock()
+                .map_err(|_| Error::Worker)?
+                .archive_page(index, target),
+        }
+    }
+}
+
+const FILE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
+
+pub(crate) const DIRECTORY_FLAGS: OFlags = FILE_FLAGS.union(OFlags::DIRECTORY);
+
+pub(crate) fn reopen_library_root(path: &Path) -> Result<File> {
+    if !path.is_absolute() {
+        return Err(Error::UnsafePath);
+    }
+    let fd = openat2(
+        CWD,
+        path,
+        DIRECTORY_FLAGS,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|error| match error {
+        Errno::LOOP => Error::UnsafePath,
+        other => io::Error::from(other).into(),
+    })?;
+    crate::flatpak::require_read_only(&fd)?;
+    Ok(fd.into())
+}
+
+pub(crate) fn open_at(directory: impl AsFd, path: &Path, flags: OFlags) -> Result<File> {
+    match openat(directory, path, flags, Mode::empty()) {
+        Ok(fd) => {
+            crate::flatpak::require_read_only(&fd)?;
+            Ok(fd.into())
+        }
+        Err(Errno::LOOP) => Err(Error::UnsafePath),
+        Err(error) => Err(io::Error::from(error).into()),
+    }
+}
+
+pub(crate) fn canonical_identity(path: &Path, file: &File) -> Result<PathBuf> {
+    let path = path.canonicalize()?;
+    let named = fs::symlink_metadata(&path)?;
+    let opened = file.metadata()?;
+    if (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+        return Err(Error::UnsafePath);
+    }
+    Ok(path)
+}
+
+/// Numeric ordering without parsing digit sequences into bounded integers.
+pub fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let a = left.to_lowercase();
+    let b = right.to_lowercase();
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while !a.is_empty() && !b.is_empty() {
+        let order = if a[0].is_ascii_digit() && b[0].is_ascii_digit() {
+            let ac = a.iter().take_while(|v| v.is_ascii_digit()).count();
+            let bc = b.iter().take_while(|v| v.is_ascii_digit()).count();
+            let az = a[..ac].iter().take_while(|&&v| v == b'0').count();
+            let bz = b[..bc].iter().take_while(|&&v| v == b'0').count();
+            let an = &a[az..ac];
+            let bn = &b[bz..bc];
+            let order = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn));
+            a = &a[ac..];
+            b = &b[bc..];
+            order
+        } else {
+            let order = a[0].cmp(&b[0]);
+            a = &a[1..];
+            b = &b[1..];
+            order
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    a.len().cmp(&b.len()).then_with(|| left.cmp(right))
+}
+
+/// Preserve the aspect ratio when reducing an image for the renderer.
+pub fn scale_to_max_side(image: RgbaImage, max_side: u32) -> RgbaImage {
+    scale_to_fit(image, [max_side.max(1); 2], Scaler::Triangle).0
+}
+
+pub fn fitted_dimensions([width, height]: [u32; 2], [max_width, max_height]: [u32; 2]) -> [u32; 2] {
+    let scale = (f64::from(max_width) / f64::from(width))
+        .min(f64::from(max_height) / f64::from(height))
+        .min(1.0);
+    [
+        (f64::from(width) * scale).max(1.0) as u32,
+        (f64::from(height) * scale).max(1.0) as u32,
+    ]
+}
+
+pub(crate) fn scale_to_fit(
+    image: RgbaImage,
+    bounds: [u32; 2],
+    scaler: Scaler,
+) -> (RgbaImage, Option<Scaler>) {
+    let original = [image.width(), image.height()];
+    let [width, height] = fitted_dimensions(original, bounds);
+    if [width, height] == original {
+        (image, None)
+    } else {
+        (scaler.resize(&image, width, height), Some(scaler))
+    }
+}

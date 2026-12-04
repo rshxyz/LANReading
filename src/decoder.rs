@@ -1,0 +1,546 @@
+use crate::{
+    Error, Result,
+    comic::{
+        MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_PAGES, PageRaster, RasterTarget, Scaler,
+        fitted_dimensions,
+    },
+};
+use image::RgbaImage;
+use rustix::{
+    fd::{AsFd, OwnedFd},
+    net::{
+        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+        SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+    },
+};
+use std::{
+    fs::File,
+    io::{self, IoSlice, IoSliceMut, Read, Write},
+    mem::MaybeUninit,
+    os::unix::net::UnixStream,
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+mod archive;
+mod sandbox;
+
+const OPEN_ARCHIVE: u8 = 1;
+const READ_PAGE: u8 = 2;
+const DECODE_IMAGE: u8 = 3;
+const READY: u8 = 0;
+const SANDBOX_REJECTED: u8 = 1;
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[repr(u8)]
+pub enum DecoderLimit {
+    #[error("The archive contains more than 20,000 entries.")]
+    ArchiveEntries = 7,
+    #[error("The archive index is larger than 32 MiB.")]
+    ArchiveIndex,
+    #[error("The archive contains more than 10,000 image pages.")]
+    PageCount,
+    #[error("An image page file is larger than 32 MiB.")]
+    PageBytes,
+    #[error("An image page occupies more than 64 MiB of compressed archive data.")]
+    CompressedPageBytes,
+    #[error("An image side is longer than 32,768 pixels.")]
+    ImageSide,
+    #[error("An image contains more than 33,554,432 pixels.")]
+    ImagePixels,
+    #[error("Decoding an image exceeds the 256 MiB allocation limit.")]
+    ImageMemory,
+}
+
+impl DecoderLimit {
+    fn from_status(status: u8) -> Option<Self> {
+        [
+            Self::ArchiveEntries,
+            Self::ArchiveIndex,
+            Self::PageCount,
+            Self::PageBytes,
+            Self::CompressedPageBytes,
+            Self::ImageSide,
+            Self::ImagePixels,
+            Self::ImageMemory,
+        ]
+        .into_iter()
+        .find(|limit| *limit as u8 == status)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Worker {
+    socket: UnixStream,
+    child: Option<Child>,
+    timeout: Duration,
+}
+
+impl Worker {
+    pub(crate) fn start(executable: &Path) -> Result<Self> {
+        let (socket, peer) = UnixStream::pair().map_err(|_| Error::DecoderLaunch)?;
+        socket
+            .set_write_timeout(Some(RESPONSE_TIMEOUT))
+            .map_err(|_| Error::DecoderLaunch)?;
+        let stdin = OwnedFd::from(peer.try_clone().map_err(|_| Error::DecoderLaunch)?);
+        let stdout = OwnedFd::from(peer);
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::null());
+        if let Some(allocator) = std::env::var_os("LD_PRELOAD").filter(|value| !value.is_empty()) {
+            command.env("LD_PRELOAD", allocator);
+        }
+        let child = command.spawn().map_err(|_| Error::DecoderLaunch)?;
+        // Command retains its configured standard I/O for subsequent spawns.
+        // Drop the parent-side copies so a child exit immediately signals EOF.
+        drop(command);
+        let mut worker = Self {
+            socket,
+            child: Some(child),
+            timeout: RESPONSE_TIMEOUT,
+        };
+        match worker.reply().byte() {
+            Ok(READY) => Ok(worker),
+            Ok(SANDBOX_REJECTED) => Err(Error::Sandbox),
+            _ => Err(Error::DecoderStartup),
+        }
+    }
+
+    pub(crate) fn open_archive(&mut self, file: &File) -> Result<usize> {
+        self.exchange(|worker| {
+            worker.send_file(OPEN_ARCHIVE, file)?;
+            let mut reply = worker.reply();
+            reply.status()?;
+            let pages = reply.number()? as usize;
+            if !(1..=MAX_PAGES).contains(&pages) {
+                return Err(Error::DecoderReply);
+            }
+            Ok(pages)
+        })
+    }
+
+    pub(crate) fn archive_page(
+        &mut self,
+        index: usize,
+        target: RasterTarget,
+    ) -> Result<PageRaster> {
+        self.exchange(|worker| {
+            let mut request = [READ_PAGE; 5];
+            request[1..].copy_from_slice(&(index as u32).to_le_bytes());
+            worker.send(&request)?;
+            worker.request_raster(target)
+        })
+    }
+
+    pub(crate) fn image_file(&mut self, file: &File, target: RasterTarget) -> Result<PageRaster> {
+        self.exchange(|worker| {
+            worker.send_file(DECODE_IMAGE, file)?;
+            worker.request_raster(target)
+        })
+    }
+
+    fn exchange<T>(&mut self, request: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.child.is_none() {
+            return Err(Error::DecoderReply);
+        }
+        let result = request(self);
+        if matches!(result, Err(Error::DecoderReply)) {
+            self.stop();
+        }
+        result
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> Result<()> {
+        self.socket
+            .write_all(bytes)
+            .map_err(|_| Error::DecoderReply)
+    }
+
+    fn send_file(&self, request: u8, file: &File) -> Result<()> {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let fds = [file.as_fd()];
+        let mut ancillary = SendAncillaryBuffer::new(&mut space);
+        if !ancillary.push(SendAncillaryMessage::ScmRights(&fds))
+            || sendmsg(
+                &self.socket,
+                &[IoSlice::new(&[request])],
+                &mut ancillary,
+                SendFlags::NOSIGNAL,
+            ) != Ok(1)
+        {
+            return Err(Error::DecoderReply);
+        }
+        Ok(())
+    }
+
+    fn request_raster(&mut self, target: RasterTarget) -> Result<PageRaster> {
+        let ([width, height], tall_limit) = match target {
+            RasterTarget::Fit(bounds) => (bounds, 0),
+            RasterTarget::Viewport {
+                bounds, max_side, ..
+            } => (bounds, max_side),
+        };
+        for value in [width, height, tall_limit] {
+            self.send(&value.to_le_bytes())?;
+        }
+        if let RasterTarget::Viewport { scaler, .. } = target {
+            self.send(&[scaler as u8])?;
+        }
+        let mut reply = self.reply();
+        reply.status()?;
+        let original = [reply.number()?, reply.number()?];
+        pixel_bytes(original[0], original[1]).ok_or(Error::DecoderReply)?;
+        let bounds = target.bounds_for(original);
+        let width = reply.number()?;
+        let height = reply.number()?;
+        if [width, height] != fitted_dimensions(original, bounds) {
+            return Err(Error::DecoderReply);
+        }
+        let downsampler = if [width, height] == original {
+            None
+        } else {
+            let scaler = Scaler::from_code(reply.byte()?).ok_or(Error::DecoderReply)?;
+            if scaler != target.scaler_for(original) && scaler != Scaler::Triangle {
+                return Err(Error::DecoderReply);
+            }
+            Some(scaler)
+        };
+        let size = pixel_bytes(width, height).ok_or(Error::DecoderReply)?;
+        let mut pixels = vec![0; size];
+        reply
+            .read_exact(&mut pixels)
+            .map_err(|_| Error::DecoderReply)?;
+        let pixels = RgbaImage::from_raw(width, height, pixels).ok_or(Error::DecoderReply)?;
+        Ok(PageRaster {
+            pixels,
+            original,
+            downsampler,
+        })
+    }
+
+    fn reply(&mut self) -> Reply<'_> {
+        Reply {
+            socket: &mut self.socket,
+            deadline: Instant::now() + self.timeout,
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Reply<'a> {
+    socket: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+impl Read for Reply<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.socket.set_read_timeout(Some(remaining))?;
+        self.socket.read(buffer)
+    }
+}
+
+impl Reply<'_> {
+    fn byte(&mut self) -> Result<u8> {
+        let mut byte = [0];
+        self.read_exact(&mut byte)
+            .map_err(|_| Error::DecoderReply)?;
+        Ok(byte[0])
+    }
+
+    fn status(&mut self) -> Result<()> {
+        match self.byte()? {
+            0 => Ok(()),
+            1 => Err(Error::Archive),
+            2 => Err(Error::Empty),
+            3 => Err(Error::Image),
+            5 => Err(Error::UnsafePath),
+            status => {
+                Err(DecoderLimit::from_status(status).map_or(Error::DecoderReply, Error::from))
+            }
+        }
+    }
+
+    fn number(&mut self) -> Result<u32> {
+        let mut bytes = [0; 4];
+        self.read_exact(&mut bytes)
+            .map_err(|_| Error::DecoderReply)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+}
+
+fn pixel_bytes(width: u32, height: u32) -> Option<usize> {
+    let pixels = u64::from(width) * u64::from(height);
+    (width <= MAX_IMAGE_SIDE
+        && height <= MAX_IMAGE_SIDE
+        && (1..=MAX_IMAGE_PIXELS).contains(&pixels))
+    .then(|| (pixels * 4) as usize)
+}
+
+fn write_response<T>(
+    output: &mut impl Write,
+    result: Result<T>,
+    success: impl FnOnce(&mut dyn Write, T) -> io::Result<()>,
+) -> io::Result<()> {
+    match result {
+        Ok(value) => {
+            output.write_all(&[0])?;
+            success(output, value)?;
+        }
+        Err(error) => {
+            let status = match error {
+                Error::Archive => 1,
+                Error::Empty => 2,
+                Error::Image => 3,
+                Error::DecoderLimit(limit) => limit as u8,
+                Error::UnsafePath => 5,
+                _ => 6,
+            };
+            output.write_all(&[status])?;
+        }
+    }
+    output.flush()
+}
+
+fn write_image(output: &mut dyn Write, raster: PageRaster) -> io::Result<()> {
+    output.write_all(&raster.original[0].to_le_bytes())?;
+    output.write_all(&raster.original[1].to_le_bytes())?;
+    output.write_all(&raster.pixels.width().to_le_bytes())?;
+    output.write_all(&raster.pixels.height().to_le_bytes())?;
+    if let Some(scaler) = raster.downsampler {
+        output.write_all(&[scaler as u8])?;
+    }
+    output.write_all(raster.pixels.as_raw())
+}
+
+fn read_target(input: &mut impl Read) -> Result<RasterTarget> {
+    let mut words = [0; 3];
+    for word in &mut words {
+        let mut bytes = [0; 4];
+        input.read_exact(&mut bytes)?;
+        *word = u32::from_le_bytes(bytes);
+    }
+    let [width, height, tall_limit] = words;
+    let bounds = [width, height];
+    let target = match tall_limit {
+        0 => RasterTarget::Fit(bounds),
+        max_side @ 1..=MAX_IMAGE_SIDE => {
+            let mut code = [0];
+            input.read_exact(&mut code)?;
+            let scaler = Scaler::from_code(code[0]).ok_or(Error::Worker)?;
+            RasterTarget::Viewport {
+                bounds,
+                max_side,
+                scaler,
+            }
+        }
+        _ => return Err(Error::Worker),
+    };
+    target.valid().then_some(target).ok_or(Error::Worker)
+}
+
+fn read_request(input: impl AsFd) -> Result<Option<(u8, Option<File>)>> {
+    let mut tag = [0];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let result = recvmsg(
+        input,
+        &mut [IoSliceMut::new(&mut tag)],
+        &mut ancillary,
+        RecvFlags::CMSG_CLOEXEC,
+    )
+    .map_err(io::Error::from)?;
+    if result.bytes == 0 {
+        return Ok(None);
+    }
+    if result.bytes != 1 || result.flags.contains(ReturnFlags::CTRUNC) {
+        return Err(Error::Worker);
+    }
+    let mut messages = ancillary.drain();
+    let file = match messages.next() {
+        Some(RecvAncillaryMessage::ScmRights(mut fds)) => {
+            let fd = fds.next().ok_or(Error::Worker)?;
+            if fds.next().is_some() {
+                return Err(Error::Worker);
+            }
+            Some(File::from(fd))
+        }
+        Some(_) => return Err(Error::Worker),
+        None => None,
+    };
+    if messages.next().is_some() {
+        return Err(Error::Worker);
+    }
+    Ok(Some((tag[0], file)))
+}
+
+/// Worker entry point. No comic data is received before the sandbox is enforced.
+pub fn serve() -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    if let Err(error) = sandbox::restrict() {
+        // Report only the phase. The parent has not sent any comic data.
+        let _ = output
+            .write_all(&[SANDBOX_REJECTED])
+            .and_then(|()| output.flush());
+        return Err(error);
+    }
+    output.write_all(&[READY])?;
+    output.flush()?;
+    let mut archive = None;
+    while let Some((tag, file)) = read_request(&input)? {
+        match (tag, file) {
+            (OPEN_ARCHIVE, Some(file)) if archive.is_none() => {
+                let result = archive::Archive::open(file).map(|opened| {
+                    let count = opened.len();
+                    archive = Some(opened);
+                    count as u32
+                });
+                write_response(&mut output, result, |out, count| {
+                    out.write_all(&count.to_le_bytes())
+                })?;
+            }
+            (READ_PAGE, None) => {
+                let mut index = [0; 4];
+                input.read_exact(&mut index)?;
+                let target = read_target(&mut input)?;
+                let result = archive
+                    .as_ref()
+                    .ok_or(Error::Worker)?
+                    .read_page(u32::from_le_bytes(index) as usize, target);
+                write_response(&mut output, result, write_image)?;
+            }
+            (DECODE_IMAGE, Some(file)) if archive.is_none() => {
+                let target = read_target(&mut input)?;
+                let result = archive::read_image(file, target);
+                write_response(&mut output, result, write_image)?;
+            }
+            _ => return Err(Error::Worker),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn worker_script(script: &str) -> tempfile::TempPath {
+        let mut file = tempfile::NamedTempFile::new().expect("create decoder fixture");
+        writeln!(file, "#!/bin/sh\nset -eu\n{script}").expect("write decoder fixture");
+        fs::set_permissions(file.path(), Permissions::from_mode(0o700))
+            .expect("make decoder fixture executable");
+        file.into_temp_path()
+    }
+
+    fn reply_script(bytes: impl IntoIterator<Item = u8>) -> String {
+        let bytes: String = bytes
+            .into_iter()
+            .map(|byte| format!("\\{byte:03o}"))
+            .collect();
+        format!("printf '{bytes}'")
+    }
+
+    #[test]
+    fn rejects_raster_limits_above_the_supported_range() {
+        let request = [16, 16, u32::MAX].map(u32::to_le_bytes).concat();
+        assert!(matches!(
+            read_target(&mut request.as_slice()),
+            Err(Error::Worker)
+        ));
+    }
+
+    #[test]
+    fn decoder_startup_errors_distinguish_launch_policy_and_unexpected_exit() {
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        assert!(matches!(
+            Worker::start(&directory.path().join("missing")),
+            Err(Error::DecoderLaunch)
+        ));
+
+        let failed_policy = worker_script("printf '\\001'");
+        assert!(matches!(Worker::start(&failed_policy), Err(Error::Sandbox)));
+        let early_exit = worker_script("exit 1");
+        assert!(matches!(
+            Worker::start(&early_exit),
+            Err(Error::DecoderStartup)
+        ));
+    }
+
+    #[test]
+    fn failed_decoder_replies_stop_and_reap_the_worker() {
+        let with_dimensions = |dimensions: [u32; 4]| {
+            [0].into_iter()
+                .chain(dimensions.into_iter().flat_map(u32::to_le_bytes))
+        };
+        for (scenario, response) in [
+            ("time limit", "exec sleep 30".to_owned()),
+            ("early exit", "exit 0".to_owned()),
+            ("unknown status", reply_script([255])),
+            ("truncated header", reply_script([0, 1])),
+            (
+                "mismatched dimensions",
+                reply_script(with_dimensions([1, 1, 2, 1])),
+            ),
+            (
+                "truncated raster",
+                reply_script(with_dimensions([1; 4]).chain([0])),
+            ),
+        ] {
+            let script = worker_script(&format!(
+                "printf '\\000'\ndd bs=1 count=17 of=/dev/null status=none\n{response}"
+            ));
+            let mut worker = Worker::start(&script).expect("start decoder fixture");
+            if scenario == "time limit" {
+                worker.timeout = Duration::from_millis(100);
+            }
+            let pid = worker.child.as_ref().expect("running decoder fixture").id();
+            assert!(
+                matches!(
+                    worker.archive_page(0, RasterTarget::Fit([1, 1])),
+                    Err(Error::DecoderReply)
+                ),
+                "{scenario}"
+            );
+            assert!(worker.child.is_none(), "{scenario}");
+            assert!(
+                matches!(
+                    worker.archive_page(0, RasterTarget::Fit([1, 1])),
+                    Err(Error::DecoderReply)
+                ),
+                "{scenario}"
+            );
+            let child = std::path::PathBuf::from(format!("/proc/{pid}"));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while child.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!child.exists(), "decoder was not reaped after {scenario}");
+        }
+    }
+}

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")/.." && pwd -P)
+target=${LANREADING_TARGET_DIR:-$project/target}
+mkdir -p "$target"
+target=$(realpath "$target")
+
+rust_prefix=${LANREADING_RUST_PREFIX:-$(dirname "$project")/.toolchains}
+if [[ -n ${LANREADING_RUST_PREFIX:-} || -x $rust_prefix/cargo/bin/cargo ]]; then
+    cargo_dir="$rust_prefix/cargo"
+    rustup_dir="$rust_prefix/rustup"
+else
+    cargo_dir=${CARGO_HOME:-$HOME/.cargo}
+    rustup_dir=${RUSTUP_HOME:-$HOME/.rustup}
+fi
+if [[ ! -x $cargo_dir/bin/cargo || ! -d $rustup_dir/toolchains ]]; then
+    printf 'Install Rust with rustup or set LANREADING_RUST_PREFIX.\n' >&2
+    exit 1
+fi
+cargo_dir=$(realpath "$cargo_dir")
+rustup_dir=$(realpath "$rustup_dir")
+
+sdk_options=()
+if [[ -n ${LANREADING_SDK_COMMIT:-} ]]; then
+    sdk_options+=(--commit="$LANREADING_SDK_COMMIT")
+fi
+if [[ ${LANREADING_REMAP_BUILD_PATHS:-} == 1 ]]; then
+    rustflags=$(printf '%s\037' \
+        "--remap-path-prefix=$project=/usr/src/lanreading" \
+        "--remap-path-prefix=$cargo_dir=/usr/src/cargo" \
+        "--remap-path-prefix=$rustup_dir=/usr/src/rust" \
+        "--remap-path-prefix=$target=/usr/src/lanreading-build")
+    sdk_options+=(--env="CARGO_ENCODED_RUSTFLAGS=${rustflags%$'\037'}")
+fi
+tool=cargo
+if [[ ${1:-} == --rustc-version ]]; then
+    tool=rustc
+    set -- --version --verbose
+fi
+exec flatpak run "${sdk_options[@]}" --filesystem="$project:ro" --filesystem="$cargo_dir" \
+    --filesystem="$rustup_dir:ro" \
+    --filesystem="$target" --cwd="$project" --command=sh org.freedesktop.Sdk//26.08 \
+    -c 'export CARGO_HOME="$1" RUSTUP_HOME="$2" CARGO_TARGET_DIR="$3"
+        tool=$4
+        shift 4
+        exec "$CARGO_HOME/bin/$tool" "$@"' sh "$cargo_dir" "$rustup_dir" "$target" "$tool" "$@"

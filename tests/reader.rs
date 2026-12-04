@@ -1,0 +1,754 @@
+use image::{
+    ImageFormat, Rgba, RgbaImage,
+    imageops::{FilterType, resize},
+};
+use lanreading::{
+    APP_ID, Error,
+    comic::{Comic, MAX_ARCHIVE_ENTRIES, MAX_PAGE_BYTES, RasterTarget, Scaler},
+    decoder::DecoderLimit,
+    library::{Sort, browse_directory, scan, sort},
+    reading::Position,
+    state::{self, LibraryIndex, ReadingProgress},
+};
+use std::{
+    fs::{self, FileTimes},
+    io::{Cursor, Write},
+    path::Path,
+    process::Command,
+    time::{Duration, UNIX_EPOCH},
+};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+fn decoder() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_lanreading-decoder"))
+}
+
+fn open(path: &Path) -> lanreading::Result<Comic> {
+    Comic::open_with_decoder(path, decoder())
+}
+
+fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    let mut output = Cursor::new(Vec::new());
+    RgbaImage::from_pixel(width, height, Rgba(color))
+        .write_to(&mut output, ImageFormat::Png)
+        .expect("test image should encode");
+    output.into_inner()
+}
+
+fn archive(path: &Path, files: &[(&str, &[u8])]) {
+    let mut zip = ZipWriter::new(fs::File::create(path).expect("create test archive"));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for (name, bytes) in files {
+        zip.start_file(*name, options).expect("start test entry");
+        zip.write_all(bytes).expect("write test entry");
+    }
+    zip.finish().expect("finish test archive");
+}
+
+#[test]
+fn file_browser_lists_real_folders_and_supported_archives() {
+    let root = tempfile::tempdir().expect("create browser fixture");
+    for name in ["Shelf 10", "Shelf 2", ".hidden"] {
+        fs::create_dir(root.path().join(name)).expect("create directory");
+    }
+    for name in ["Manga 10.zip", "Manga 2.CBZ", "page.png", ".hidden.cbz"] {
+        fs::write(root.path().join(name), []).expect("create file");
+    }
+    std::os::unix::fs::symlink("Shelf 2", root.path().join("Symlinked folder"))
+        .expect("create directory symlink");
+    std::os::unix::fs::symlink("Manga 2.CBZ", root.path().join("Symlinked comic.cbz"))
+        .expect("create archive symlink");
+
+    let listing = browse_directory(root.path(), true).expect("list directories and archives");
+    let listed: Vec<_> = listing
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.name.to_str().expect("expected fixture name"),
+                entry.is_directory,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Shelf 2", true),
+            ("Shelf 10", true),
+            ("Manga 2.CBZ", false),
+            ("Manga 10.zip", false)
+        ]
+    );
+    assert!(!listing.truncated);
+    let folders = browse_directory(root.path(), false).expect("list directories only");
+    assert_eq!(folders.entries.len(), 2);
+    assert!(folders.entries.iter().all(|entry| entry.is_directory));
+    assert!(matches!(
+        browse_directory(Path::new("relative"), true),
+        Err(Error::UnsafePath)
+    ));
+}
+
+#[test]
+fn file_browser_bounds_a_directory_listing() {
+    let root = tempfile::tempdir().expect("create browser fixture");
+    for index in 0..4_097 {
+        fs::write(root.path().join(format!("{index}.cbz")), []).expect("create archive entry");
+    }
+    let listing = browse_directory(root.path(), true).expect("browse large directory");
+    assert!(listing.truncated);
+    assert!(!listing.entries.is_empty());
+    assert!(listing.entries.len() <= 4_096);
+}
+
+#[test]
+fn opens_deflated_cbz_in_natural_order_without_extracting_pages() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let path = root.path().join("Sample.CBZ");
+    let red = png(7, 5, [255, 0, 0, 255]);
+    let blue = png(5, 7, [0, 0, 255, 255]);
+    archive(
+        &path,
+        &[
+            ("pages/10.PNG", &blue),
+            ("pages/2.png", &red),
+            ("ComicInfo.xml", b"metadata"),
+        ],
+    );
+
+    let comic = open(&path).expect("open comic");
+    assert_eq!(comic.page_count(), 2);
+    assert_eq!(
+        comic.read_page(0).expect("decode first page").dimensions(),
+        (7, 5)
+    );
+    let fitted = comic
+        .read_page_fitted(0, [4, 3])
+        .expect("resize archive page");
+    assert_eq!(fitted.original, [7, 5]);
+    assert_eq!(fitted.pixels.dimensions(), (4, 2));
+    assert_eq!(
+        comic
+            .read_page(1)
+            .expect("decode second page")
+            .get_pixel(0, 0)
+            .0,
+        [0, 0, 255, 255]
+    );
+    assert_eq!(
+        fs::read_dir(root.path()).expect("check directory").count(),
+        1
+    );
+}
+
+#[test]
+fn viewport_fits_comic_pages_and_exempts_tall_strips() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let path = root.path().join("mixed.cbz");
+    let page = RgbaImage::from_fn(60, 80, |x, y| {
+        let ink = if (x + y / 3) % 9 < 3 { 0 } else { 255 };
+        Rgba([ink, ink, ink, 255])
+    });
+    let mut page_png = Cursor::new(Vec::new());
+    page.write_to(&mut page_png, ImageFormat::Png)
+        .expect("encode patterned comic page");
+    let strip = png(40, 120, [0, 0, 255, 255]);
+    archive(&path, &[("1.png", page_png.get_ref()), ("2.png", &strip)]);
+    let comic = open(&path).expect("open mixed archive");
+    let viewport = RasterTarget::Viewport {
+        bounds: [32; 2],
+        max_side: 128,
+        scaler: Scaler::Triangle,
+    };
+    let mut outputs = Vec::new();
+    for scaler in [
+        Scaler::Triangle,
+        Scaler::Hermite,
+        Scaler::Mitchell,
+        Scaler::CatmullRom,
+        Scaler::Lanczos3,
+    ] {
+        let fitted = comic
+            .read_page_raster(
+                0,
+                RasterTarget::Viewport {
+                    bounds: [32; 2],
+                    max_side: 128,
+                    scaler,
+                },
+            )
+            .expect("fit comic page");
+        assert_eq!(fitted.original, [60, 80]);
+        assert_eq!(fitted.pixels.dimensions(), (24, 32));
+        assert!(
+            !outputs.contains(&fitted.pixels),
+            "{scaler:?} duplicates another scaler"
+        );
+        outputs.push(fitted.pixels);
+    }
+    let triangle = resize(&page, 24, 32, FilterType::Triangle);
+    assert_eq!(outputs[0], triangle);
+    assert_eq!(outputs[3], resize(&page, 24, 32, FilterType::CatmullRom));
+    assert_eq!(outputs[4], resize(&page, 24, 32, FilterType::Lanczos3));
+    let thumbnail = comic.read_page_fitted(0, [32; 2]).expect("fit thumbnail");
+    assert_eq!(thumbnail.pixels, triangle);
+    let preserved = comic
+        .read_page_raster(1, viewport)
+        .expect("keep strip at native size");
+    assert_eq!(preserved.original, [40, 120]);
+    assert_eq!(preserved.pixels.dimensions(), (40, 120));
+
+    let limited = RasterTarget::Viewport {
+        bounds: [32; 2],
+        max_side: 96,
+        scaler: Scaler::Lanczos3,
+    };
+    let fitted = comic
+        .read_page_raster(1, limited)
+        .expect("apply renderer limit to strip");
+    assert_eq!(fitted.pixels.dimensions(), (32, 96));
+    assert_eq!(fitted.downsampler, Some(Scaler::Triangle));
+}
+
+#[test]
+fn decoder_closes_inherited_descriptors_before_reading() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let path = root.path().join("sample.cbz");
+    archive(&path, &[("page.png", &png(7, 5, [0, 0, 255, 255]))]);
+
+    let output = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "exec 9</dev/null; exec \"$1\" --check \"$2\"",
+            "decoder-test",
+            env!("CARGO_BIN_EXE_lanreading"),
+        ])
+        .arg(path)
+        .output()
+        .expect("run the reader with an inheritable descriptor");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"Verified 1 image pages.\n");
+}
+
+#[test]
+fn reports_bad_archives_and_unsupported_formats() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let bad = root.path().join("bad.cbz");
+    let pdf = root.path().join("excluded.pdf");
+    fs::write(&bad, b"not a zip").expect("write invalid archive");
+    fs::write(&pdf, b"not a pdf").expect("write excluded file");
+    assert!(matches!(open(&bad), Err(Error::Archive)));
+    assert!(matches!(open(&pdf), Err(Error::Unsupported)));
+}
+
+#[test]
+fn cache_benchmark_reports_input_errors_without_panicking() {
+    let root = tempfile::tempdir().expect("create benchmark fixtures");
+    let invalid = root.path().join("private-damaged-archive.cbz");
+    let corrupt_page = root.path().join("private-damaged-page.cbz");
+    let single_page = root.path().join("private-one-page.cbz");
+    fs::write(&invalid, b"invalid archive").expect("write invalid fixture");
+    archive(&corrupt_page, &[("page.png", b"invalid PNG")]);
+    archive(&single_page, &[("page.png", &png(2, 3, [7, 8, 9, 255]))]);
+
+    for (scenario, path, status, message) in [
+        (
+            "jumps",
+            &invalid,
+            1,
+            "The archive is damaged or uses an unsupported compression method.\n",
+        ),
+        (
+            "jumps",
+            &corrupt_page,
+            1,
+            "Page 1 could not be rendered. This image is damaged or uses an unsupported format.\n",
+        ),
+        (
+            "roundtrip",
+            &single_page,
+            1,
+            "The round-trip benchmark requires at least two pages.\n",
+        ),
+        (
+            "unknown",
+            &invalid,
+            2,
+            "Usage: lanreading --benchmark-cache roundtrip|jumps COMIC\n",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lanreading"))
+            .args(["--benchmark-cache", scenario])
+            .arg(path)
+            .output()
+            .expect("run cache benchmark");
+        assert_eq!(output.stderr, message.as_bytes());
+        assert_eq!(output.status.code(), Some(status));
+    }
+}
+
+#[test]
+fn desktop_launch_requires_a_flatpak_application_sandbox() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lanreading"))
+        .output()
+        .expect("launch the reader outside its application sandbox");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        format!("Start the desktop reader with `flatpak run {APP_ID}`.\n").as_bytes()
+    );
+}
+
+#[test]
+fn cli_validation_keeps_paths_out_of_output_and_writes_no_profile_files() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let profile = root.path().join("profile");
+    fs::create_dir(&profile).expect("create disposable profile");
+    let valid = root.path().join("private-comic-fixture.cbz");
+    let invalid = root.path().join("private-damaged-fixture.cbz");
+    let page = png(2, 3, [7, 8, 9, 255]);
+    archive(&valid, &[("page.png", &page)]);
+    fs::write(&invalid, b"invalid archive").expect("write invalid fixture");
+
+    let check = |path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_lanreading"))
+            .arg("--check")
+            .arg(path)
+            .env("HOME", &profile)
+            .env("XDG_CONFIG_HOME", profile.join("config"))
+            .env("XDG_DATA_HOME", profile.join("data"))
+            .env("XDG_CACHE_HOME", profile.join("cache"))
+            .env("XDG_STATE_HOME", profile.join("state"))
+            .output()
+            .expect("run reader CLI")
+    };
+    let success = check(&valid);
+    assert!(success.status.success());
+    assert_eq!(success.stdout, b"Verified 1 image pages.\n");
+    assert!(success.stderr.is_empty());
+
+    let failure = check(&invalid);
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(failure.stdout.is_empty());
+    assert_eq!(
+        failure.stderr,
+        b"The archive is damaged or uses an unsupported compression method.\n"
+    );
+    assert!(
+        fs::read_dir(&profile)
+            .expect("check profile")
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn rejects_duplicate_zip_page_names() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let path = root.path().join("duplicate.cbz");
+    let page = png(2, 3, [7, 8, 9, 255]);
+    archive(&path, &[("a.png", &page), ("b.png", &page)]);
+    let mut bytes = fs::read(&path).expect("read generated archive");
+    let entries: Vec<_> = bytes
+        .windows(b"b.png".len())
+        .enumerate()
+        .filter_map(|(offset, name)| (name == b"b.png").then_some(offset))
+        .collect();
+    assert_eq!(entries.len(), 2, "local and central entries");
+    for offset in entries {
+        bytes[offset] = b'a';
+    }
+    fs::write(&path, bytes).expect("write duplicate name fixture");
+    assert!(matches!(open(&path), Err(Error::Archive)));
+}
+
+#[test]
+fn rejects_a_mismatched_local_zip_header() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let path = root.path().join("name-mismatch.cbz");
+    let page = png(2, 3, [7, 8, 9, 255]);
+    archive(&path, &[("page.png", &page)]);
+    let mut bytes = fs::read(&path).expect("read generated archive");
+    let local_name = bytes
+        .windows(b"page.png".len())
+        .position(|name| name == b"page.png")
+        .expect("find local filename");
+    bytes[local_name] = b'P';
+    fs::write(&path, bytes).expect("write mismatched name fixture");
+    let comic = open(&path).expect("central directory is valid");
+    assert!(matches!(comic.read_page(0), Err(Error::Archive)));
+}
+
+#[test]
+fn rejects_zip_page_bytes_with_a_bad_checksum() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let path = root.path().join("checksum.cbz");
+    let page = png(2, 3, [7, 8, 9, 255]);
+    let mut writer = ZipWriter::new(fs::File::create(&path).expect("create fixture archive"));
+    writer
+        .start_file(
+            "page.png",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .expect("start stored image");
+    writer.write_all(&page).expect("store image");
+    writer.finish().expect("finish archive");
+    let mut bytes = fs::read(&path).expect("read generated archive");
+    let payload = bytes
+        .windows(page.len())
+        .position(|part| part == page)
+        .expect("find stored image payload");
+    bytes[payload] ^= 1;
+    fs::write(&path, bytes).expect("write corrupted payload fixture");
+    let comic = open(&path).expect("headers are consistent");
+    assert!(matches!(comic.read_page(0), Err(Error::Archive)));
+}
+
+#[test]
+fn another_comic_opens_after_a_decoder_exits_mid_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let failing = root.path().join("decoder-fixture");
+    fs::write(
+        &failing,
+        b"#!/bin/sh\nset -eu\nprintf '\\000'\ndd bs=1 count=1 of=/dev/null status=none\nprintf '\\000\\001\\000\\000\\000'\ndd bs=1 count=17 of=/dev/null status=none\n",
+    )
+    .expect("write decoder fixture");
+    fs::set_permissions(&failing, fs::Permissions::from_mode(0o700))
+        .expect("make fixture executable");
+    let page = png(2, 3, [7, 8, 9, 255]);
+    let interrupted = root.path().join("interrupted.cbz");
+    archive(&interrupted, &[("page.png", &page)]);
+    let comic = Comic::open_with_decoder(&interrupted, &failing).expect("worker opens archive");
+    assert!(matches!(comic.read_page(0), Err(Error::DecoderReply)));
+
+    let next = root.path().join("next.cbz");
+    archive(&next, &[("page.png", &page)]);
+    assert_eq!(
+        open(&next)
+            .expect("open next comic")
+            .read_page(0)
+            .expect("decode next comic")
+            .dimensions(),
+        (2, 3)
+    );
+}
+
+#[test]
+fn folder_reader_rejects_a_page_replaced_by_a_symlink() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let page = root.path().join("page.png");
+    let other = root.path().join("replacement.png");
+    let bytes = png(7, 5, [255, 0, 0, 255]);
+    fs::write(&page, &bytes).expect("write image");
+    let comic = open(root.path()).expect("open folder");
+    assert!(matches!(
+        comic.read_page_fitted(0, [0, 1]),
+        Err(Error::Limit(_))
+    ));
+    let fitted = comic
+        .read_page_fitted(0, [3, 4])
+        .expect("resize folder page");
+    assert_eq!(fitted.original, [7, 5]);
+    assert_eq!(fitted.pixels.dimensions(), (3, 2));
+    assert!(comic.read_page(0).is_ok());
+    fs::rename(&page, &other).expect("rename test page");
+    std::os::unix::fs::symlink(&other, &page).expect("create test symlink");
+    assert!(matches!(comic.read_page(0), Err(Error::UnsafePath)));
+}
+
+#[test]
+fn refuses_oversized_page_stream_and_overwide_image() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let page = root.path().join("page.png");
+    fs::write(&page, png(32_769, 1, [255, 0, 0, 255])).expect("write overwide image");
+    let comic = open(root.path()).expect("open image folder");
+    assert!(matches!(
+        comic.read_page(0),
+        Err(Error::DecoderLimit(DecoderLimit::ImageSide))
+    ));
+    let file = fs::File::create(page).expect("replace image");
+    file.set_len(MAX_PAGE_BYTES + 1)
+        .expect("set oversize length");
+    assert!(matches!(
+        comic.read_page(0),
+        Err(Error::DecoderLimit(DecoderLimit::PageBytes))
+    ));
+}
+
+#[test]
+fn rejects_an_archive_with_more_than_the_entry_limit() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let path = root.path().join("large-index.cbz");
+    let mut writer = ZipWriter::new(fs::File::create(&path).expect("create test archive"));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for index in 0..=MAX_ARCHIVE_ENTRIES {
+        writer
+            .start_file(format!("{index}.txt"), options)
+            .expect("append entry");
+    }
+    writer.finish().expect("finish test archive");
+    assert!(matches!(
+        open(&path),
+        Err(Error::DecoderLimit(DecoderLimit::ArchiveEntries))
+    ));
+}
+
+#[test]
+fn scan_rejects_large_root_lists_before_opening_folders() {
+    let roots =
+        vec![std::path::PathBuf::from("/nonexistent"); lanreading::library::MAX_LIBRARY_ROOTS + 1];
+    assert!(matches!(scan(&roots), Err(Error::Limit(_))));
+}
+
+#[test]
+fn library_uses_only_selected_folders_and_sorts_by_name_and_size() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let series = root.path().join("Series");
+    fs::create_dir(&series).expect("create series directory");
+    let first = series.join("Issue 10.cbz");
+    let second = series.join("Issue 2.cbz");
+    fs::write(&first, [0; 3]).expect("write first entry");
+    fs::write(&second, [0; 5]).expect("write second entry");
+    fs::write(series.join("Excluded.cbr"), [0; 9]).expect("write excluded entry");
+    std::os::unix::fs::symlink(&second, series.join("Linked.cbz")).expect("symlink entry");
+    let mut scan = scan(&[root.path().to_path_buf()]).expect("scan library");
+    assert_eq!(scan.entries.len(), 2);
+    assert!(scan.entries.iter().all(|e| e.folder.ends_with("Series")));
+    assert_eq!(scan.folders.len(), 2);
+    assert!(scan.folders.iter().all(|folder| folder.comic_count == 2));
+    assert_eq!(scan.skipped, 1);
+    sort(&mut scan.entries, Sort::Smallest);
+    assert_eq!(scan.entries[0].path, first);
+    sort(&mut scan.entries, Sort::Name);
+    assert_eq!(scan.entries[0].path, second);
+}
+
+#[test]
+fn library_sorts_by_archive_or_latest_page_modification_time() {
+    let root = tempfile::tempdir().expect("create temporary library");
+    let image_comic = root.path().join("Image comic");
+    fs::create_dir(&image_comic).expect("create image comic folder");
+    let write_at = |path: &Path, seconds| {
+        fs::File::create(path)
+            .expect("create fixture")
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .expect("set modification timestamp");
+    };
+    write_at(&root.path().join("Issue 1.cbz"), 10);
+    write_at(&root.path().join("Issue 10.zip"), 20);
+    write_at(&root.path().join("Issue 2.cbz"), 20);
+    write_at(&image_comic.join("01.png"), 15);
+    write_at(&image_comic.join("02.png"), 30);
+    write_at(&image_comic.join("Notes.txt"), 40);
+
+    let mut scan = scan(&[root.path().to_path_buf()]).expect("scan library");
+    for (mode, expected) in [
+        (
+            Sort::ModifiedNewest,
+            ["Image comic", "Issue 2.cbz", "Issue 10.zip", "Issue 1.cbz"],
+        ),
+        (
+            Sort::ModifiedOldest,
+            ["Issue 1.cbz", "Issue 2.cbz", "Issue 10.zip", "Image comic"],
+        ),
+    ] {
+        sort(&mut scan.entries, mode);
+        let names: Vec<_> = scan
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, expected);
+    }
+}
+
+#[test]
+fn library_sorts_by_library_in_both_directions() {
+    let root = tempfile::tempdir().expect("create temporary library");
+    for (folder, name) in [
+        ("Shelf 10/Series 1", "Issue 2.cbz"),
+        ("Shelf 2/Series 10", "Issue 1.cbz"),
+        ("Shelf 2/Series 2", "Issue 3.cbz"),
+    ] {
+        let folder = root.path().join(folder);
+        fs::create_dir_all(&folder).expect("create fixture folder");
+        fs::write(folder.join(name), []).expect("create fixture archive");
+    }
+    let mut scan =
+        scan(&[root.path().join("Shelf 2"), root.path().join("Shelf 10")]).expect("scan library");
+    for (mode, expected) in [
+        (Sort::Library, ["Issue 1.cbz", "Issue 3.cbz", "Issue 2.cbz"]),
+        (
+            Sort::LibraryDescending,
+            ["Issue 2.cbz", "Issue 1.cbz", "Issue 3.cbz"],
+        ),
+    ] {
+        sort(&mut scan.entries, mode);
+        let names: Vec<_> = scan
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, expected);
+    }
+}
+
+#[test]
+fn library_entry_rechecks_its_directory_chain_on_open() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let library = root.path().join("library");
+    let series = library.join("series");
+    fs::create_dir_all(&series).expect("create library");
+    let bytes = png(3, 3, [0, 0, 255, 255]);
+    archive(&series.join("issue.cbz"), &[("page.png", &bytes)]);
+
+    let result = scan(&[library]).expect("scan library");
+    let entry = result.entries.first().expect("find comic");
+    assert!(entry.open_with_decoder(decoder()).is_ok());
+    let moved = root.path().join("moved");
+    fs::rename(&series, &moved).expect("relocate series");
+    std::os::unix::fs::symlink(moved, &series).expect("replace series with a link");
+    assert!(entry.open_with_decoder(decoder()).is_err());
+}
+
+#[test]
+fn saved_library_roots_require_canonical_parent_components() {
+    let temporary = tempfile::tempdir().expect("temporary library");
+    let root = temporary.path().join("real/shelf");
+    let alias = temporary.path().join("alias");
+    fs::create_dir_all(&root).expect("create library");
+    fs::write(root.join("issue.cbz"), []).expect("create indexable file");
+    std::os::unix::fs::symlink(temporary.path().join("real"), &alias).expect("create a path alias");
+    let selected = alias.join("shelf");
+    let canonical =
+        lanreading::library::canonical_root(&selected).expect("resolve explicit selection");
+    assert_eq!(canonical, root);
+    assert_eq!(
+        scan(&[canonical])
+            .expect("scan selected root")
+            .entries
+            .len(),
+        1
+    );
+    let scan = scan(&[selected]).expect("scan checks the saved path");
+    assert_eq!(scan.unavailable_roots, 1);
+    assert!(scan.entries.is_empty());
+}
+
+#[test]
+fn keeps_cover_separate_and_clamps_spread_navigation() {
+    let mut p = Position {
+        page: 0,
+        double: true,
+    };
+    assert_eq!(p.pages(5), [0]);
+    p.next(5);
+    assert_eq!(p.pages(5), [1, 2]);
+    p.next(5);
+    assert_eq!(p.pages(5), [3, 4]);
+    p.next(5);
+    assert_eq!(p.pages(5), [3, 4]);
+    p.previous(5);
+    p.previous(5);
+    assert_eq!(p.pages(5), [0]);
+    p.set(usize::MAX, 6);
+    assert_eq!(p.pages(6), [5]);
+}
+
+#[test]
+fn defaults_do_not_create_files_and_explicit_state_can_be_removed() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let directory = root.path().join("app-data");
+    let library = directory.join("library.json");
+    let progress = directory.join("progress.json");
+    assert!(
+        state::load::<LibraryIndex>(&library)
+            .expect("empty library")
+            .roots
+            .is_empty()
+    );
+    assert!(
+        state::load::<ReadingProgress>(&progress)
+            .expect("empty reading positions")
+            .pages
+            .is_empty()
+    );
+    assert!(!directory.exists());
+    let index = LibraryIndex {
+        roots: vec![root.path().to_owned()],
+        ..LibraryIndex::default()
+    };
+    state::save(&library, &index).expect("save library explicitly");
+    assert_eq!(
+        state::load::<LibraryIndex>(&library)
+            .expect("load saved library")
+            .roots,
+        index.roots
+    );
+    assert!(!progress.exists());
+    state::remove(&library).expect("clear library");
+    assert!(!library.exists());
+}
+
+#[test]
+fn refuses_symlinks_in_saved_data() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let storage = root.path().join("storage");
+    let outside = root.path().join("outside");
+    fs::create_dir(&outside).expect("create separate directory");
+    std::os::unix::fs::symlink(&outside, &storage).expect("link state directory");
+    let path = storage.join("progress.json");
+    assert!(state::save(&path, &ReadingProgress::default()).is_err());
+    assert!(!outside.join("progress.json").exists());
+
+    let target = outside.join("progress.json");
+    fs::write(&target, br#"{"pages":{},"revision":0}"#).expect("valid reading positions");
+    let link = outside.join("link.json");
+    std::os::unix::fs::symlink(&target, &link).expect("link saved file");
+    assert!(state::load::<ReadingProgress>(&link).is_err());
+    state::remove(&link).expect("remove only the link");
+    assert!(target.is_file());
+}
+
+#[test]
+fn corrupt_state_is_not_treated_as_empty() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let library = root.path().join("library.json");
+    let progress = root.path().join("progress.json");
+    for contents in [
+        r#"{"roots":[],"revision":0,"unexpected":true}"#,
+        r#"{"roots":[]}"#,
+    ] {
+        fs::write(&library, contents).expect("write invalid library");
+        assert!(matches!(
+            state::load::<LibraryIndex>(&library),
+            Err(Error::State)
+        ));
+        assert_eq!(
+            fs::read_to_string(&library).expect("unchanged library"),
+            contents
+        );
+    }
+    for contents in [
+        r#"{"pages":{},"revision":0,"unexpected":true}"#,
+        r#"{"pages":{}}"#,
+    ] {
+        fs::write(&progress, contents).expect("write invalid progress");
+        assert!(matches!(
+            state::load::<ReadingProgress>(&progress),
+            Err(Error::State)
+        ));
+        assert_eq!(
+            fs::read_to_string(&progress).expect("unchanged progress"),
+            contents
+        );
+    }
+}

@@ -1,0 +1,6 @@
+/target/
+/.flatpak-builder/
+/build-flatpak/
+/dist/
+/vendor/
+/.flatpak-build.*/
