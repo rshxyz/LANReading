@@ -1,10 +1,10 @@
 use crate::{
     Error, Result,
     comic::{
-        MAX_ARCHIVE_ENTRIES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES,
-        PageRaster, RasterTarget, natural_cmp, scale_to_fit, visible_image,
+        MAX_ARCHIVE_ENTRIES, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES, PageRaster, RasterTarget,
+        natural_cmp, scale_to_fit, visible_image,
     },
-    decoder::DecoderLimit,
+    decoder::{DecoderLimit, MAX_COMPRESSED_PAGE_BYTES},
 };
 use flate2::read::DeflateDecoder;
 use image::{ImageError, ImageFormat, ImageReader, error::LimitErrorKind};
@@ -19,7 +19,6 @@ use std::{
 };
 
 const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_COMPRESSED_PAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) struct Archive {
     archive: ZipArchive<FileReader>,
@@ -79,11 +78,10 @@ impl Archive {
             if pages.len() == MAX_PAGES {
                 return Err(DecoderLimit::PageCount.into());
             }
-            if entry.uncompressed_size_hint() > MAX_PAGE_BYTES {
-                return Err(DecoderLimit::PageBytes.into());
-            }
-            if entry.compressed_size_hint() > MAX_COMPRESSED_PAGE_BYTES {
-                return Err(DecoderLimit::CompressedPageBytes.into());
+            check_page_bytes(entry.uncompressed_size_hint())?;
+            let bytes = entry.compressed_size_hint();
+            if bytes > MAX_COMPRESSED_PAGE_BYTES {
+                return Err(DecoderLimit::CompressedPageBytes { bytes }.into());
             }
             let method = entry.compression_method();
             let flags = entry.flags();
@@ -147,18 +145,22 @@ impl Archive {
         {
             return Err(Error::Archive);
         }
+        let size = page.wayfinder.uncompressed_size_hint();
         let bytes = match page.method {
-            CompressionMethod::STORE => bounded_read(entry.verifying_reader(entry.reader())),
-            CompressionMethod::DEFLATE => {
-                bounded_read(entry.verifying_reader(DeflateDecoder::new(entry.reader())))
+            CompressionMethod::STORE => {
+                read_page_bytes(entry.verifying_reader(entry.reader()), size)
             }
+            CompressionMethod::DEFLATE => read_page_bytes(
+                entry.verifying_reader(DeflateDecoder::new(entry.reader())),
+                size,
+            ),
             _ => return Err(Error::Archive),
         }
         .map_err(|error| match error {
             Error::Io(_) => Error::Archive,
             other => other,
         })?;
-        decode(&bytes, target)
+        decode(bytes, target)
     }
 }
 
@@ -183,55 +185,89 @@ fn regular_size(file: &File) -> Result<u64> {
 }
 
 pub(super) fn read_image(file: File, target: RasterTarget) -> Result<PageRaster> {
-    if regular_size(&file)? > MAX_PAGE_BYTES {
-        return Err(DecoderLimit::PageBytes.into());
-    }
-    let bytes = bounded_read(file)?;
-    decode(&bytes, target)
+    let size = regular_size(&file)?;
+    decode(read_page_bytes(file, size)?, target)
 }
 
-fn bounded_read(reader: impl Read) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PAGE_BYTES {
-        return Err(DecoderLimit::PageBytes.into());
+fn check_page_bytes(bytes: u64) -> Result<()> {
+    if bytes > MAX_PAGE_BYTES {
+        return Err(DecoderLimit::PageBytes { bytes }.into());
     }
-    Ok(bytes)
+    Ok(())
 }
 
-fn reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
-    let mut reader = ImageReader::new(Cursor::new(bytes))
+fn read_page_bytes(mut reader: impl Read, size: u64) -> Result<Vec<u8>> {
+    check_page_bytes(size)?;
+    // Read only the advertised size plus a probe to detect surplus and finish ZIP verification.
+    let mut bytes = vec![0; size as usize];
+    reader.read_exact(&mut bytes)?;
+    match reader.read(&mut [0])? {
+        0 => Ok(bytes),
+        _ if size == MAX_PAGE_BYTES => Err(DecoderLimit::PageStreamBytes.into()),
+        _ => Err(io::Error::from(io::ErrorKind::InvalidData).into()),
+    }
+}
+
+fn image_format(bytes: &[u8]) -> Result<ImageFormat> {
+    ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|_| Error::Image)?;
-    if !matches!(
-        reader.format(),
-        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Bmp)
-    ) {
-        return Err(Error::Image);
-    }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_SIDE);
-    limits.max_image_height = Some(MAX_IMAGE_SIDE);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    Ok(reader)
+        .map_err(|_| Error::Image)?
+        .format()
+        .filter(|format| {
+            matches!(
+                format,
+                ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Bmp
+            )
+        })
+        .ok_or(Error::Image)
 }
 
-fn decode(bytes: &[u8], target: RasterTarget) -> Result<PageRaster> {
-    let (width, height) = reader(bytes)?.into_dimensions().map_err(image_error)?;
+fn png_dimension_limit(bytes: &[u8]) -> Option<DecoderLimit> {
+    // The PNG decoder validates the IHDR before returning its dimension error.
+    // Read the measurements from that fixed header without processing further chunks.
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    DecoderLimit::for_dimensions(width, height)
+}
+
+fn decode(bytes: Vec<u8>, target: RasterTarget) -> Result<PageRaster> {
+    let format = image_format(&bytes)?;
+    let mut probe = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    if format == ImageFormat::Png {
+        // PNG applies side limits before reading the remaining metadata.
+        limits.max_image_width = Some(MAX_IMAGE_SIDE);
+        limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    }
+    probe.limits(limits.clone());
+    let (width, height) = match probe.into_dimensions() {
+        Ok(size) => size,
+        Err(ImageError::Limits(limit))
+            if format == ImageFormat::Png && limit.kind() == LimitErrorKind::DimensionError =>
+        {
+            return Err(png_dimension_limit(&bytes)
+                .unwrap_or(DecoderLimit::ImageDimensionsUnknown)
+                .into());
+        }
+        Err(error) => return Err(image_error(error)),
+    };
     if width == 0 || height == 0 {
         return Err(Error::Image);
     }
-    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
-        return Err(DecoderLimit::ImageSide.into());
-    }
-    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return Err(DecoderLimit::ImagePixels.into());
+    if let Some(limit) = DecoderLimit::for_dimensions(width, height) {
+        return Err(limit.into());
     }
     let original = [width, height];
     let bounds = target.bounds_for(original);
-    let image = reader(bytes)?.decode().map_err(image_error)?.to_rgba8();
-    let (pixels, downsampler) = scale_to_fit(image, bounds, target.scaler_for(original));
+    let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    reader.limits(limits);
+    let image = reader.decode().map_err(image_error)?;
+    drop(bytes);
+    let (pixels, downsampler) =
+        scale_to_fit(image.into_rgba8(), bounds, target.scaler_for(original));
     Ok(PageRaster {
         pixels,
         original,
@@ -245,7 +281,7 @@ fn image_error(error: ImageError) -> Error {
             DecoderLimit::ImageMemory.into()
         }
         ImageError::Limits(limit) if limit.kind() == LimitErrorKind::DimensionError => {
-            DecoderLimit::ImageSide.into()
+            DecoderLimit::ImageDimensionsUnknown.into()
         }
         _ => Error::Image,
     }

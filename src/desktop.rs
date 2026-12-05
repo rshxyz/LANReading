@@ -1,6 +1,7 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    fmt::Display,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -2249,25 +2250,30 @@ impl ReaderApp {
                 });
             });
         }
-        let open_error = self
-            .failed_open
-            .as_ref()
-            .filter(|_| !self.library_view && !self.benchmark.is_open())
-            .map(|(path, error)| format!("{} — {error}", self.path_label(path)));
-        if let Some(message) = open_error.as_ref().or(self.notice.as_ref()).cloned() {
-            top_bar(ui, "status-bar", true, |ui| {
+        let reader_active = !browsing && !self.benchmark.is_open();
+        let open_failed = reader_active && self.failed_open.is_some();
+        if reader_active {
+            self.reader_errors(ui);
+        } else if self.benchmark.is_comparing()
+            && let Some((path, page, error)) = self.benchmark.comic_error()
+        {
+            top_bar(ui, "reader-errors", true, |ui| {
+                let label = comic_error_label(ui, &path, page, error);
+                inset_label(ui, label);
+            });
+        }
+        if !open_failed && let Some(message) = self.notice.as_ref() {
+            let dismiss = top_bar(ui, "status-bar", true, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     inset_label(ui, egui::Label::new(message));
                     let dismiss = ui.small_button("Dismiss");
-                    if dismiss.clicked() && !dismiss.double_clicked() {
-                        if open_error.is_some() {
-                            self.failed_open = None;
-                        } else {
-                            self.notice = None;
-                        }
-                    }
-                });
+                    dismiss.clicked() && !dismiss.double_clicked()
+                })
+                .inner
             });
+            if dismiss {
+                self.notice = None;
+            }
         }
         HeaderLayout {
             title_height,
@@ -2276,6 +2282,38 @@ impl ReaderApp {
                 let size = ui.available_size() + Vec2::new(0.0, reader_height_adjustment);
                 ReaderViewport::new(ui.ctx(), size, self.cache_mode())
             }),
+        }
+    }
+
+    fn reader_errors(&mut self, ui: &mut egui::Ui) {
+        if let Some((path, error)) = &self.failed_open {
+            let dismiss = top_bar(ui, "reader-errors", true, |ui| {
+                let label = comic_error_label(ui, path, None, error);
+                inset_label(ui, label);
+                let dismiss = ui.small_button("Dismiss");
+                dismiss.clicked() && !dismiss.double_clicked()
+            });
+            if dismiss {
+                self.failed_open = None;
+            }
+        } else if let Some(comic) = &self.comic {
+            let mut errors = self
+                .visible_pages()
+                .into_iter()
+                .filter_map(|page| match self.textures.get(&page) {
+                    Some(Rendered::Error(error)) => Some((page, error)),
+                    _ => None,
+                })
+                .peekable();
+            if errors.peek().is_some() {
+                top_bar(ui, "reader-errors", true, |ui| {
+                    for (page, error) in errors {
+                        let label =
+                            comic_error_label(ui, &comic.page_file_path(page), Some(page), error);
+                        inset_label(ui, label);
+                    }
+                });
+            }
         }
     }
 
@@ -2461,7 +2499,10 @@ impl ReaderApp {
         } else if self.benchmark.is_comparing() {
             self.benchmark.path()
         } else {
-            self.comic.as_ref().map(|comic| comic.path.as_path())
+            self.comic
+                .as_ref()
+                .map(|comic| comic.path.as_path())
+                .or_else(|| self.failed_open.as_ref().map(|(path, _)| path.as_path()))
         }
     }
 
@@ -2851,14 +2892,7 @@ impl ReaderApp {
                             );
                             x = image_rect.right();
                         }
-                        Some(Rendered::Error(error)) => {
-                            ui.painter().text(
-                                egui::pos2(x, y),
-                                Align2::LEFT_TOP,
-                                format!("Page {} — {error}", index + 1),
-                                egui::TextStyle::Body.resolve(ui.style()),
-                                ui.visuals().error_fg_color,
-                            );
+                        Some(Rendered::Error(_)) => {
                             x += MISSING_PAGE_SIDE * scale;
                         }
                         None => {
@@ -3219,6 +3253,20 @@ fn inset_label(ui: &mut egui::Ui, label: egui::Label) -> egui::Response {
         })
         .show(ui, |ui| ui.add(label))
         .inner
+}
+
+fn comic_error_label(
+    ui: &egui::Ui,
+    path: &Path,
+    page: Option<usize>,
+    error: impl Display,
+) -> egui::Label {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let message = match page {
+        Some(page) => format!("Page {} — {error}\n{}", page + 1, path.display()),
+        None => format!("{error}\n{}", path.display()),
+    };
+    egui::Label::new(RichText::new(message).color(ui.visuals().error_fg_color)).wrap()
 }
 
 fn toolbar_text_width(ui: &mut egui::Ui, label: &str, style: egui::TextStyle) -> f32 {
@@ -4113,7 +4161,10 @@ mod tests {
                                 app.set_library_view(&ctx, false);
                                 app.opening = Some(PathBuf::from("/private/example/oversize.cbz"));
                                 app.report_open_failure(
-                                    lanreading::decoder::DecoderLimit::PageBytes.into(),
+                                    lanreading::decoder::DecoderLimit::PageBytes {
+                                        bytes: 90 * 1024 * 1024,
+                                    }
+                                    .into(),
                                 );
                             }
                         });
@@ -4143,11 +4194,20 @@ mod tests {
         let _ = frame(&mut app, click());
         assert!(!app.library_view);
         let output = frame(&mut app, vec![]);
-        assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Text(text)
-                if text.galley.job.text.contains("oversize.cbz — A safety limit")
-                    && !text.galley.job.text.contains("/private/example"))
-        }));
+        let filename = text_shape(&output, "oversize.cbz");
+        let error = text_shape(&output, "90 MiB > 64 MiB limit.");
+        assert!(
+            error
+                .galley
+                .job
+                .text
+                .contains("/private/example/oversize.cbz")
+        );
+        assert_eq!(
+            error.galley.job.sections[0].format.color,
+            ctx.style_of(ctx.theme()).visuals.error_fg_color
+        );
+        assert!(filename.visual_bounding_rect().bottom() < error.visual_bounding_rect().top());
         let _ = frame(&mut app, click());
         assert!(
             !app.picking_path(),
@@ -4156,6 +4216,69 @@ mod tests {
         time.set(time.get() + 0.5);
         let _ = frame(&mut app, click());
         assert!(app.picking_path(), "a later click still opens the picker");
+    }
+
+    fn text_shape<'a>(output: &'a egui::FullOutput, text: &str) -> &'a egui::epaint::TextShape {
+        output
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text.contains(text) => Some(shape),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text {text}"))
+    }
+
+    #[test]
+    fn failed_page_shows_its_full_path_in_red_below_the_filename() {
+        let folder = tempfile::tempdir().expect("temporary image folder");
+        let page = folder.path().join("01.png");
+        std::fs::write(&page, []).expect("indexable page");
+        let ctx = egui::Context::default();
+        let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+        app.set_library_view(&ctx, false);
+        app.show_comic(Comic::open(folder.path()).expect("open test comic"));
+        let error = Error::from(lanreading::decoder::DecoderLimit::ImageDimensions {
+            width: 8192,
+            height: 4097,
+        });
+        app.textures.insert(0, Rendered::Error(error.to_string()));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(680.0, 420.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.header(ui);
+            },
+        );
+        output.textures_delta.clear();
+        let name = display_name(folder.path());
+        let filename = text_shape(&output, &name);
+        let error = text_shape(&output, "Page 1 — A safety limit");
+        assert!(
+            error
+                .galley
+                .job
+                .text
+                .contains("33,562,624 pixels > 33,554,432 pixel limit.")
+        );
+        assert!(
+            error
+                .galley
+                .job
+                .text
+                .contains(page.to_str().expect("fixture path is UTF-8"))
+        );
+        assert_eq!(
+            error.galley.job.sections[0].format.color,
+            ctx.style_of(ctx.theme()).visuals.error_fg_color
+        );
+        assert!(filename.visual_bounding_rect().bottom() < error.visual_bounding_rect().top());
+        assert!(!app.show_full_path);
     }
 
     #[test]

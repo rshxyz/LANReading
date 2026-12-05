@@ -465,22 +465,116 @@ fn folder_reader_rejects_a_page_replaced_by_a_symlink() {
 }
 
 #[test]
-fn refuses_oversized_page_stream_and_overwide_image() {
+fn reports_image_dimensions_and_page_size_limits() {
     let root = tempfile::tempdir().expect("create temporary directory");
     let page = root.path().join("page.png");
-    fs::write(&page, png(32_769, 1, [255, 0, 0, 255])).expect("write overwide image");
+    fs::write(&page, []).expect("create indexable page");
     let comic = open(root.path()).expect("open image folder");
-    assert!(matches!(
-        comic.read_page(0),
-        Err(Error::DecoderLimit(DecoderLimit::ImageSide))
-    ));
+    for ((width, height), expected) in [
+        (
+            (32_769u32, 1u32),
+            "Image width is 32,769 pixels > 32,768 pixel limit.",
+        ),
+        (
+            (1, 32_769),
+            "Image height is 32,769 pixels > 32,768 pixel limit.",
+        ),
+        (
+            (8192, 4097),
+            "Image contains 33,562,624 pixels > 33,554,432 pixel limit.",
+        ),
+        (
+            (32_769, 32_769),
+            concat!(
+                "Image width is 32,769 pixels > 32,768 pixel limit. ",
+                "Image height is 32,769 pixels > 32,768 pixel limit. ",
+                "Image contains 1,073,807,361 pixels > 33,554,432 pixel limit."
+            ),
+        ),
+    ] {
+        let mut header = png(1, 1, [255, 0, 0, 255]);
+        header[16..20].copy_from_slice(&width.to_be_bytes());
+        header[20..24].copy_from_slice(&height.to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(&header[12..29]);
+        header[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+        fs::write(&page, header).expect("write a PNG header beyond the image limits");
+        let error = comic.read_page(0).expect_err("reject oversized dimensions");
+        assert!(matches!(
+            error,
+            Error::DecoderLimit(DecoderLimit::ImageDimensions { width: w, height: h })
+                if (w, h) == (width, height)
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!("A safety limit was exceeded. {expected}")
+        );
+    }
+
     let file = fs::File::create(page).expect("replace image");
-    file.set_len(MAX_PAGE_BYTES + 1)
-        .expect("set oversize length");
+    let bytes = 90 * 1024 * 1024;
+    file.set_len(bytes).expect("set oversize length");
+    let error = comic.read_page(0).expect_err("reject oversized page");
     assert!(matches!(
-        comic.read_page(0),
-        Err(Error::DecoderLimit(DecoderLimit::PageBytes))
+        error,
+        Error::DecoderLimit(DecoderLimit::PageBytes { bytes: actual }) if actual == bytes
     ));
+    assert!(error.to_string().contains("90 MiB > 64 MiB limit"));
+}
+
+#[test]
+fn accepts_a_64_mib_page_and_rejects_a_larger_archive_member() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let folder = root.path().join("images");
+    fs::create_dir(&folder).expect("create image folder");
+    let page = folder.join("01.png");
+    fs::write(&page, png(4, 3, [60, 80, 100, 255])).expect("write valid page");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&page)
+        .expect("open fixture");
+    assert_eq!(MAX_PAGE_BYTES, 64 * 1024 * 1024);
+    file.set_len(MAX_PAGE_BYTES)
+        .expect("pad the valid PNG to the limit");
+
+    let comic = open(&folder).expect("open image folder");
+    assert_eq!(
+        comic.read_page(0).expect("read 64 MiB page").dimensions(),
+        (4, 3)
+    );
+
+    let archive = |filename, bytes| {
+        file.set_len(bytes).expect("set synthetic page length");
+        let path = root.path().join(filename);
+        let mut zip = ZipWriter::new(fs::File::create(&path).expect("create archive"));
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(1));
+        zip.start_file("01.png", options).expect("add ZIP page");
+        std::io::copy(
+            &mut fs::File::open(&page).expect("open padded page"),
+            &mut zip,
+        )
+        .expect("write ZIP page");
+        zip.finish().expect("finish archive");
+        path
+    };
+    let within = open(&archive("within.cbz", MAX_PAGE_BYTES)).expect("open 64 MiB archive page");
+    assert_eq!(
+        within
+            .read_page(0)
+            .expect("read 64 MiB ZIP page")
+            .dimensions(),
+        (4, 3)
+    );
+
+    let above = archive("above.cbz", MAX_PAGE_BYTES + 1);
+    let error = open(&above).expect_err("reject oversized archive page");
+    assert!(matches!(
+        error,
+        Error::DecoderLimit(DecoderLimit::PageBytes { bytes }) if bytes == MAX_PAGE_BYTES + 1
+    ));
+    assert!(error.to_string().contains("64 MiB + 1 byte > 64 MiB limit"));
 }
 
 #[test]

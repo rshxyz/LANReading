@@ -50,7 +50,7 @@ Settings are saved as you change them.
 | Enable thumbnail view | Off | Adds a cover grid and preloads covers while browsing the library. |
 | Save library folders to disk | Off | Keeps your library folders and lets you choose a startup folder. |
 | Save reading positions to disk | Off | Resumes reading across launches. |
-| Show full file path in Reader | Off | Shows the full path in the filename bar. |
+| Show full file path in Reader | Off | Shows the full path in the filename bar. Comic errors always show the affected path in the reader. |
 | Load pages at source file resolution | Off | Keeps source dimensions up to the graphics limit. |
 | Hide navigation bar in Reader | Off | Hides the navigation bar in Reader. |
 | Hide Reader controls | Off | Hides the controls above the page. |
@@ -96,7 +96,7 @@ Dotted names describe nested keys in `settings.json`. Omitted keys use the defau
 | `privacy.remember_library` | `false` | `true` saves library folders across launches, `false` keeps them for the session |
 | `privacy.remember_reading_position` | `false` | `true` saves reading positions across launches, `false` keeps them for the session |
 | `privacy.thumbnail_view_enabled` | `false` | `true` enables the thumbnail view, `false` disables it |
-| `privacy.show_full_path` | `false` | `true` shows the full path, `false` shows the filename |
+| `privacy.show_full_path` | `false` | `true` shows the full path in the filename bar, `false` shows the filename |
 | `reader.source_sizing` | `false` | `true` keeps source resolution within graphics limits, `false` sizes pages for the viewport |
 | `reader.hidden_bars.navigation` | `false` | `true` hides the navigation bar, `false` shows it |
 | `reader.hidden_bars.reader` | `false` | `true` hides the Reader controls, `false` shows them |
@@ -122,7 +122,7 @@ omitted when empty.
 ## Security review
 
 - Flatpak grants Wayland, graphics devices, and read-only Home access. LANReading requires read-only mounts for comics and libraries. The in-app picker uses existing grants, and saved library roots reopen without following symlinks.
-- The separate decoder accepts read-only regular files and requires Landlock ABI 6 and seccomp. It enforces archive, image, and memory limits. Both processes disable core dumps.
+- The separate decoder accepts read-only regular files and requires Landlock ABI 6 and seccomp. The encoded page and its ZIP-compressed entry each have a 64 MiB limit. Image dimensions are limited to 32,768 pixels per side and 33,554,432 pixels total. The decoder limits memory use, and both processes disable core dumps.
 - Optional saves use private files and atomic writes. A settings lock and per-file revisions guard against stale writes from other windows. The decoder uses the allocator configured through `LD_PRELOAD` when present.
 - Archive pages decode in memory. The Flatpak has no network permission. The Linux AT-SPI screen-reader integration was removed.
 

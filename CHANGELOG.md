@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- Show comic failures in red with the affected path. Report the measured file size, width, height, or total pixel count when it exceeds a limit.
+- Allow encoded image pages up to 64 MiB.
+
 ## 1.0.0
 
 - Read CBZ and ZIP archives and image folders with single-page, spread, and manga layouts.

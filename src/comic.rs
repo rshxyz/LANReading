@@ -6,6 +6,7 @@ use rustix::{
     io::Errno,
 };
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -15,7 +16,7 @@ use std::{
     sync::Mutex,
 };
 
-pub const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 pub const MAX_IMAGE_SIDE: u32 = 32_768;
 pub const MAX_ARCHIVE_ENTRIES: usize = 20_000;
@@ -200,6 +201,17 @@ impl Comic {
 
     pub fn page_count(&self) -> usize {
         self.count
+    }
+
+    pub fn page_file_path(&self, index: usize) -> Cow<'_, Path> {
+        match &self.source {
+            Source::Folder { pages, .. } => pages
+                .get(index)
+                .map_or(Cow::Borrowed(self.path.as_path()), |name| {
+                    Cow::Owned(self.path.join(name))
+                }),
+            Source::Archive(_) => Cow::Borrowed(&self.path),
+        }
     }
 
     pub fn read_page(&self, index: usize) -> Result<RgbaImage> {

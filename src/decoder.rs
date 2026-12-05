@@ -1,8 +1,8 @@
 use crate::{
     Error, Result,
     comic::{
-        MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_PAGES, PageRaster, RasterTarget, Scaler,
-        fitted_dimensions,
+        MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES, PageRaster, RasterTarget,
+        Scaler, fitted_dimensions,
     },
 };
 use image::RgbaImage;
@@ -33,42 +33,121 @@ const DECODE_IMAGE: u8 = 3;
 const READY: u8 = 0;
 const SANDBOX_REJECTED: u8 = 1;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+const MIB: u64 = 1024 * 1024;
+const MAX_COMPRESSED_PAGE_BYTES: u64 = 64 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[repr(u8)]
 pub enum DecoderLimit {
     #[error("The archive contains more than 20,000 entries.")]
-    ArchiveEntries = 7,
+    ArchiveEntries,
     #[error("The archive index is larger than 32 MiB.")]
     ArchiveIndex,
     #[error("The archive contains more than 10,000 image pages.")]
     PageCount,
-    #[error("An image page file is larger than 32 MiB.")]
-    PageBytes,
-    #[error("An image page occupies more than 64 MiB of compressed archive data.")]
-    CompressedPageBytes,
-    #[error("An image side is longer than 32,768 pixels.")]
-    ImageSide,
-    #[error("An image contains more than 33,554,432 pixels.")]
-    ImagePixels,
+    #[error("Image page file is {} > {} MiB limit.", mib(*.bytes), MAX_PAGE_BYTES / MIB)]
+    PageBytes { bytes: u64 },
+    #[error("Compressed archive page is {} > {} MiB limit.", mib(*.bytes), MAX_COMPRESSED_PAGE_BYTES / MIB)]
+    CompressedPageBytes { bytes: u64 },
+    #[error("{}", image_dimensions_message(*.width, *.height))]
+    ImageDimensions { width: u32, height: u32 },
+    #[error("The decoder rejected the image dimensions.")]
+    ImageDimensionsUnknown,
     #[error("Decoding an image exceeds the 256 MiB allocation limit.")]
     ImageMemory,
+    #[error("The image page stream exceeds the {} MiB limit.", MAX_PAGE_BYTES / MIB)]
+    PageStreamBytes,
+}
+
+fn mib(bytes: u64) -> String {
+    let whole = bytes / MIB;
+    let remainder = bytes % MIB;
+    let hundredths = remainder * 100 / MIB;
+    match (remainder, hundredths) {
+        (0, _) => format!("{whole} MiB"),
+        (1, 0) => format!("{whole} MiB + 1 byte"),
+        (extra, 0) => format!("{whole} MiB + {extra} bytes"),
+        _ => format!("{whole}.{hundredths:02} MiB"),
+    }
+}
+
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut result = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    result
+}
+
+fn image_dimensions_message(width: u32, height: u32) -> String {
+    let [width, height] = [width, height].map(u64::from);
+    let side_limit = u64::from(MAX_IMAGE_SIDE);
+    [
+        ("Image width is", width, side_limit),
+        ("Image height is", height, side_limit),
+        ("Image contains", width * height, MAX_IMAGE_PIXELS),
+    ]
+    .into_iter()
+    .filter(|&(_, actual, limit)| actual > limit)
+    .map(|(label, actual, limit)| {
+        format!(
+            "{label} {} pixels > {} pixel limit.",
+            grouped(actual),
+            grouped(limit)
+        )
+    })
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
 impl DecoderLimit {
-    fn from_status(status: u8) -> Option<Self> {
-        [
-            Self::ArchiveEntries,
-            Self::ArchiveIndex,
-            Self::PageCount,
-            Self::PageBytes,
-            Self::CompressedPageBytes,
-            Self::ImageSide,
-            Self::ImagePixels,
-            Self::ImageMemory,
-        ]
-        .into_iter()
-        .find(|limit| *limit as u8 == status)
+    fn for_dimensions(width: u32, height: u32) -> Option<Self> {
+        (width != 0
+            && height != 0
+            && (width > MAX_IMAGE_SIDE
+                || height > MAX_IMAGE_SIDE
+                || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS))
+            .then_some(Self::ImageDimensions { width, height })
+    }
+
+    fn wire(self) -> (u8, Option<u64>) {
+        match self {
+            Self::ArchiveEntries => (7, None),
+            Self::ArchiveIndex => (8, None),
+            Self::PageCount => (9, None),
+            Self::PageBytes { bytes } => (10, Some(bytes)),
+            Self::CompressedPageBytes { bytes } => (11, Some(bytes)),
+            Self::ImageDimensions { width, height } => {
+                (12, Some(u64::from(width) | (u64::from(height) << 32)))
+            }
+            Self::ImageDimensionsUnknown => (13, None),
+            Self::ImageMemory => (14, None),
+            Self::PageStreamBytes => (15, None),
+        }
+    }
+
+    fn read(status: u8, reply: &mut Reply<'_>) -> Result<Self> {
+        Ok(match status {
+            7 => Self::ArchiveEntries,
+            8 => Self::ArchiveIndex,
+            9 => Self::PageCount,
+            10 => Self::PageBytes {
+                bytes: reply.over_limit(MAX_PAGE_BYTES)?,
+            },
+            11 => Self::CompressedPageBytes {
+                bytes: reply.over_limit(MAX_COMPRESSED_PAGE_BYTES)?,
+            },
+            12 => {
+                Self::for_dimensions(reply.number()?, reply.number()?).ok_or(Error::DecoderReply)?
+            }
+            13 => Self::ImageDimensionsUnknown,
+            14 => Self::ImageMemory,
+            15 => Self::PageStreamBytes,
+            _ => return Err(Error::DecoderReply),
+        })
     }
 }
 
@@ -278,9 +357,7 @@ impl Reply<'_> {
             2 => Err(Error::Empty),
             3 => Err(Error::Image),
             5 => Err(Error::UnsafePath),
-            status => {
-                Err(DecoderLimit::from_status(status).map_or(Error::DecoderReply, Error::from))
-            }
+            status => Err(DecoderLimit::read(status, self)?.into()),
         }
     }
 
@@ -289,6 +366,17 @@ impl Reply<'_> {
         self.read_exact(&mut bytes)
             .map_err(|_| Error::DecoderReply)?;
         Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn over_limit(&mut self, limit: u64) -> Result<u64> {
+        let mut bytes = [0; 8];
+        self.read_exact(&mut bytes)
+            .map_err(|_| Error::DecoderReply)?;
+        let value = u64::from_le_bytes(bytes);
+        if value <= limit {
+            return Err(Error::DecoderReply);
+        }
+        Ok(value)
     }
 }
 
@@ -310,12 +398,18 @@ fn write_response<T>(
             output.write_all(&[0])?;
             success(output, value)?;
         }
+        Err(Error::DecoderLimit(limit)) => {
+            let (status, measure) = limit.wire();
+            output.write_all(&[status])?;
+            if let Some(value) = measure {
+                output.write_all(&value.to_le_bytes())?;
+            }
+        }
         Err(error) => {
             let status = match error {
                 Error::Archive => 1,
                 Error::Empty => 2,
                 Error::Image => 3,
-                Error::DecoderLimit(limit) => limit as u8,
                 Error::UnsafePath => 5,
                 _ => 6,
             };
@@ -503,6 +597,14 @@ mod tests {
             ("early exit", "exit 0".to_owned()),
             ("unknown status", reply_script([255])),
             ("truncated header", reply_script([0, 1])),
+            ("truncated limit measurement", reply_script([10, 1])),
+            (
+                "measurement within the limit",
+                reply_script(
+                    [12].into_iter()
+                        .chain([1u32, 1].into_iter().flat_map(u32::to_le_bytes)),
+                ),
+            ),
             (
                 "mismatched dimensions",
                 reply_script(with_dimensions([1, 1, 2, 1])),

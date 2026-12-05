@@ -1,4 +1,9 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use eframe::egui::{self, Align, Align2, Button, Key, Layout, Vec2, ViewportCommand};
 use lanreading::{
@@ -10,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEFAULT_ZOOM, Fit, Job, MISSING_PAGE_SIDE, OpenSource, PAGE_CACHE_BYTES, PageLoad,
-    ReaderViewport, cap_zoom, fit_combo, page_image_rect, page_jump, reader_view_size,
-    scaler_combo, texture_display_scale, zoom_controls, zoom_in,
+    ReaderViewport, cap_zoom, comic_error_label, fit_combo, page_image_rect, page_jump,
+    reader_view_size, scaler_combo, texture_display_scale, zoom_controls, zoom_in,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +250,7 @@ pub(super) struct ScalerBenchmark {
     view: BenchmarkView,
     revision: u64,
     pending: Option<OpenSource>,
+    opening: Option<PathBuf>,
     job: Option<Job<(u64, Result<Output>)>>,
     comic: Option<Arc<Comic>>,
     page: usize,
@@ -300,7 +306,29 @@ impl ScalerBenchmark {
     }
 
     pub(super) fn path(&self) -> Option<&Path> {
-        self.comic.as_ref().map(|comic| comic.path.as_path())
+        self.comic
+            .as_ref()
+            .map(|comic| comic.path.as_path())
+            .or_else(|| {
+                self.error.as_ref()?;
+                self.opening.as_deref()
+            })
+    }
+
+    pub(super) fn comic_error(&self) -> Option<(Cow<'_, Path>, Option<usize>, &Error)> {
+        if let (Some(path), Some(error)) = (&self.opening, &self.error) {
+            return Some((Cow::Borrowed(path), None, error));
+        }
+        let comic = self.comic.as_ref()?;
+        let (request, shown) = self.shown.as_ref()?;
+        if request.page != self.page {
+            return None;
+        }
+        Some((
+            comic.page_file_path(self.page),
+            Some(self.page),
+            shown.as_ref().err()?,
+        ))
     }
 
     pub(super) fn reader_reference(&self) -> (Option<Arc<Comic>>, usize, Fit, f32) {
@@ -309,6 +337,7 @@ impl ScalerBenchmark {
 
     pub(super) fn load(&mut self, ctx: &egui::Context, source: OpenSource) {
         self.reset_comic();
+        self.opening = Some(source.path().to_path_buf());
         self.pending = Some(source);
         if self.is_open() {
             self.compare();
@@ -381,7 +410,10 @@ impl ScalerBenchmark {
         if let Some(result) = Job::poll(&mut self.job) {
             match result {
                 Ok((revision, result)) if revision == self.revision => match result {
-                    Ok(Output::Opened(comic)) => self.comic = Some(Arc::new(comic)),
+                    Ok(Output::Opened(comic)) => {
+                        self.opening = None;
+                        self.comic = Some(Arc::new(comic));
+                    }
                     Ok(Output::Source(request, source))
                         if self.is_comparing() && request.page == self.page =>
                     {
@@ -533,7 +565,9 @@ impl ScalerBenchmark {
         show_details: bool,
         picker_enabled: bool,
     ) -> bool {
-        if let Some(error) = &self.error {
+        if self.opening.is_none()
+            && let Some(error) = &self.error
+        {
             ui.colored_label(ui.visuals().error_fg_color, error.to_string());
         }
         if self.comic.is_none() {
@@ -638,16 +672,10 @@ impl ScalerBenchmark {
                 .as_ref()
                 .filter(|(key, _)| key.same_source(request))
                 .map(|(_, comparison)| comparison.as_ref());
-            let panels = match comparison {
-                Some(Ok(comparison)) => comparison.panels(request),
-                Some(Err(error)) => {
-                    [PanelView {
-                        panel: Some(Err(error)),
-                        updating: false,
-                    }; 3]
-                }
-                None => [PanelView::default(); 3],
-            };
+            let panels = comparison
+                .and_then(|result| result.ok())
+                .map(|comparison| comparison.panels(request))
+                .unwrap_or_default();
             let drawn = comparison
                 .and_then(|comparison| comparison.ok())
                 .map(|comparison| {
@@ -703,12 +731,20 @@ impl ScalerBenchmark {
                         );
                     }
                     (Some(Err(error)), _) => {
-                        ui.put(rect, egui::Label::new(error.to_string()).wrap());
+                        if let Some(comic) = &self.comic {
+                            let label = comic_error_label(
+                                ui,
+                                &comic.page_file_path(request.page),
+                                Some(request.page),
+                                error,
+                            );
+                            ui.put(rect, label);
+                        }
                     }
                     (None, _) if self.job.is_some() || self.pending.is_some() => {
                         ui.put(rect, egui::Spinner::new());
                     }
-                    _ => {
+                    _ if !comparison.is_some_and(|result| result.is_err()) => {
                         painter.text(
                             rect.center(),
                             Align2::CENTER_CENTER,
@@ -717,6 +753,7 @@ impl ScalerBenchmark {
                             ui.visuals().weak_text_color(),
                         );
                     }
+                    _ => {}
                 }
             }
         });
