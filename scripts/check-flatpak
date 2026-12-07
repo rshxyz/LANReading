@@ -111,6 +111,9 @@ with zipfile.ZipFile(fixture, "w", compression=zipfile.ZIP_DEFLATED) as comic:
         image += chunk(b"IEND", b"")
         comic.writestr(f"{number}.png", image)
         (images / f"{number}.png").write_bytes(image)
+with zipfile.ZipFile(fixture.parent / "damaged.cbz", "w", compression=zipfile.ZIP_DEFLATED) as comic:
+    comic.write(images / "1.png", "1.png")
+    comic.writestr("2.png", b"damaged page")
 PY
 
 read_mount=(--filesystem="$library:ro")
@@ -139,6 +142,12 @@ check_session='
                 printf "Wayland startup or frame submission failed (status %s).\n" "$status" >&2
                 exit 1
             fi
+            ;;
+        damaged)
+            status=0
+            result=$(/app/bin/lanreading --check "$2" 2>&1) || status=$?
+            test "$status" = 1
+            test "$result" = "Page 2 — This image is damaged or uses an unsupported format."
             ;;
         *)
             result=$(/app/bin/lanreading --check "$2")
@@ -177,6 +186,8 @@ fi
 run_session check "$fixture" "${read_mount[@]}" --unset-env=LD_PRELOAD
 run_session check "$library/images" "${read_mount[@]}" --unset-env=LD_PRELOAD
 printf 'Archive and image folder opened on a read-only mount with LD_PRELOAD unset.\n'
+run_session damaged "$library/damaged.cbz" "${read_mount[@]}" --unset-env=LD_PRELOAD
+printf 'The first damaged page reports a page number without a path or profile writes.\n'
 
 home_fixture_dir=$(mktemp -d "$HOME/.lanreading-flatpak-check.XXXXXXXX")
 documents_dir="$home_fixture_dir/Comic shelf"

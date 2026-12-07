@@ -6,9 +6,10 @@ use std::{
 };
 
 pub(super) const COVER_SIDE: u32 = 192;
-const SORTS: [(Sort, &str); 8] = [
+const SORTS: [(Sort, &str); 9] = [
     (Sort::Name, "Name A–Z"),
     (Sort::NameDescending, "Name Z–A"),
+    (Sort::ComicTitle, "Comic title A–Z"),
     (Sort::Library, "Library A–Z"),
     (Sort::LibraryDescending, "Library Z–A"),
     (Sort::Smallest, "Smallest file first"),

@@ -9,7 +9,7 @@ use std::{
     borrow::Cow,
     cmp::Ordering,
     ffi::{OsStr, OsString},
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
@@ -79,11 +79,44 @@ impl RasterTarget {
 enum Source {
     Folder {
         directory: File,
-        pages: Vec<OsString>,
+        pages: Vec<(OsString, FileStamp)>,
         executable: PathBuf,
         worker: Mutex<Option<Worker>>,
     },
-    Archive(Mutex<Worker>),
+    Archive {
+        file: File,
+        stamp: FileStamp,
+        executable: PathBuf,
+        worker: Mutex<Worker>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileStamp {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    pub(crate) fn new(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            bytes: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    fn verify(self, file: &File) -> Result<()> {
+        if self != Self::new(&file.metadata()?) {
+            return Err(Error::SourceChanged);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -166,13 +199,17 @@ impl Comic {
                     if pages.len() == MAX_PAGES {
                         return Err(Error::Limit("more than 10,000 pages"));
                     }
-                    pages.push(name.to_owned());
+                    let page = open_at(&file, Path::new(name), METADATA_FLAGS)?;
+                    let metadata = page.metadata()?;
+                    if metadata.is_file() {
+                        pages.push((name.to_owned(), FileStamp::new(&metadata)));
+                    }
                 }
             }
             if pages.is_empty() {
                 return Err(Error::Empty);
             }
-            pages.sort_by(|a, b| {
+            pages.sort_by(|(a, _), (b, _)| {
                 natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()).then_with(|| a.cmp(b))
             });
             let count = pages.len();
@@ -186,9 +223,19 @@ impl Comic {
                 count,
             )
         } else if metadata.is_file() && archive_path(&path) {
+            let stamp = FileStamp::new(&metadata);
             let mut worker = Worker::start(executable)?;
-            let count = worker.open_archive(&file)?;
-            (Source::Archive(Mutex::new(worker)), count)
+            let count = worker.open_archive(&file);
+            stamp.verify(&file)?;
+            (
+                Source::Archive {
+                    file,
+                    stamp,
+                    executable: executable.to_path_buf(),
+                    worker: Mutex::new(worker),
+                },
+                count?,
+            )
         } else {
             return Err(Error::Unsupported);
         };
@@ -207,10 +254,10 @@ impl Comic {
         match &self.source {
             Source::Folder { pages, .. } => pages
                 .get(index)
-                .map_or(Cow::Borrowed(self.path.as_path()), |name| {
+                .map_or(Cow::Borrowed(self.path.as_path()), |(name, _)| {
                     Cow::Owned(self.path.join(name))
                 }),
-            Source::Archive(_) => Cow::Borrowed(&self.path),
+            Source::Archive { .. } => Cow::Borrowed(&self.path),
         }
     }
 
@@ -224,6 +271,14 @@ impl Comic {
     }
 
     pub fn read_page_raster(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
+        self.render_page(index, target, false)
+    }
+
+    pub fn retry_page_raster(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
+        self.render_page(index, target, true)
+    }
+
+    fn render_page(&self, index: usize, target: RasterTarget, restart: bool) -> Result<PageRaster> {
         if index >= self.count {
             return Err(Error::Empty);
         }
@@ -237,11 +292,21 @@ impl Comic {
                 executable,
                 worker,
             } => {
-                let file = open_at(directory, Path::new(&pages[index]), FILE_FLAGS)?;
+                let (name, stamp) = &pages[index];
+                let file = match open_at(directory, Path::new(name), FILE_FLAGS) {
+                    Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(Error::SourceChanged);
+                    }
+                    result => result?,
+                };
                 if !file.metadata()?.is_file() {
                     return Err(Error::UnsafePath);
                 }
                 let mut worker = worker.lock().map_err(|_| Error::Worker)?;
+                stamp.verify(&file)?;
+                if restart {
+                    *worker = None;
+                }
                 if worker.is_none() {
                     *worker = Some(Worker::start(executable)?);
                 }
@@ -252,12 +317,30 @@ impl Comic {
                 if matches!(result, Err(Error::DecoderReply)) {
                     *worker = None;
                 }
+                stamp.verify(&file)?;
                 result
             }
-            Source::Archive(worker) => worker
-                .lock()
-                .map_err(|_| Error::Worker)?
-                .archive_page(index, target),
+            Source::Archive {
+                file,
+                stamp,
+                executable,
+                worker,
+            } => {
+                let mut worker = worker.lock().map_err(|_| Error::Worker)?;
+                stamp.verify(file)?;
+                if restart {
+                    let mut replacement = Worker::start(executable)?;
+                    let pages = replacement.open_archive(file);
+                    stamp.verify(file)?;
+                    if pages? != self.count {
+                        return Err(Error::DecoderReply);
+                    }
+                    *worker = replacement;
+                }
+                let result = worker.archive_page(index, target);
+                stamp.verify(file)?;
+                result
+            }
         }
     }
 }
@@ -268,6 +351,8 @@ const FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK);
 
 pub(crate) const DIRECTORY_FLAGS: OFlags = FILE_FLAGS.union(OFlags::DIRECTORY);
+pub(crate) const METADATA_FLAGS: OFlags =
+    OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
 pub(crate) fn reopen_library_root(path: &Path) -> Result<File> {
     if !path.is_absolute() {

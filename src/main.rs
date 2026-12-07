@@ -29,17 +29,20 @@ fn main() -> ExitCode {
             eprintln!("Usage: lanreading --check COMIC_OR_IMAGE_FOLDER");
             return ExitCode::from(2);
         };
-        let result = Comic::open(&PathBuf::from(path)).and_then(|comic| {
-            for index in 0..comic.page_count() {
-                comic.read_page(index)?;
+        let comic = match Comic::open(&PathBuf::from(path)) {
+            Ok(comic) => comic,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
             }
-            println!("Verified {} image pages.", comic.page_count());
-            Ok(())
-        });
-        if let Err(error) = result {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
+        };
+        for index in 0..comic.page_count() {
+            if let Err(error) = comic.read_page(index) {
+                eprintln!("Page {} — {error}", index + 1);
+                return ExitCode::FAILURE;
+            }
         }
+        println!("Verified {} image pages.", comic.page_count());
         return ExitCode::SUCCESS;
     }
     if first.as_deref() == Some(OsStr::new("--version")) {
@@ -48,7 +51,7 @@ fn main() -> ExitCode {
     }
     if first.as_deref() == Some(OsStr::new("--help")) {
         println!(
-            "{APP_NAME}\n\nUsage: lanreading [COMIC_OR_IMAGE_FOLDER]\n       lanreading --check COMIC_OR_IMAGE_FOLDER\n       lanreading --version\n\nStart the desktop reader through Flatpak.\nPrivate sessions are the default. No reading history or thumbnails are saved."
+            "{APP_NAME}\n\nUsage: lanreading [COMIC_OR_IMAGE_FOLDER]\n       lanreading --check COMIC_OR_IMAGE_FOLDER\n       lanreading --version\n\nStart the desktop reader through Flatpak.\nUse --check for automated tests or troubleshooting. Reader reports page failures as they occur.\nPrivate sessions are the default. No reading history or thumbnails are saved."
         );
         return ExitCode::SUCCESS;
     }

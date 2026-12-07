@@ -21,6 +21,7 @@ flatpak run org.local.LANReading//stable
 ## Session controls and launch options
 
 - **Reader** starts at 100% zoom with your saved fit mode and downsampler. Changes to those three controls last for the session. Comics resume where you left off while the app is open.
+- If the decoder stops, **Retry page** starts a fresh decoder. If a page read detects a change to the source, **Reopen comic** keeps your place and zoom.
 - **Library** and **Benchmark Library** share the current search and folder filter. Search starts blank after a restart.
 - **Benchmark Reader** keeps its place and zoom when you switch views.
 - To open a comic at launch, pass its path after `flatpak run org.local.LANReading//stable`. For cache flags and diagnostic commands, see [Developer launch options](#developer-launch-options).
@@ -32,7 +33,8 @@ Click the app name to go back to Library. Drag the title bar or its text buttons
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+O | Open a comic |
-| Ctrl+Left / Ctrl+Right | Previous or next comic in the current library results |
+| Ctrl+Left / Ctrl+Right | Previous or next comic in the current library results, in the selected sort order |
+| R | Open a different random comic from the selected folder and its subfolders, or from every library when **All folders** is selected. The search text has no effect. |
 | Left / Right | Turn a page or spread, following manga direction |
 | Page Up / Page Down | Previous or next page or spread |
 | Scroll up / down | Scroll the page. At an edge, scroll twice in the same direction to turn a page. |
@@ -67,11 +69,15 @@ Settings are saved as you change them.
 | Library | Startup folder, List or Thumbnails, sort order, and visible columns. The defaults are All folders, List, and Name A–Z, with Name, Library, File size, and Last modified visible. Click a column to sort. |
 | Benchmark Reader | The middle and right downsamplers. They start at Triangle and Lanczos3. |
 
+**Name A–Z** and **Name Z–A** sort full filenames. Choose **Comic title A–Z** to put an unnumbered comic before its numbered issues. This option compares titles first and uses the archive extension to break ties. Both styles sort digits numerically.
+
 ## Share a folder with Flatpak
 
 The Flatpak grants read-only access to your configured Documents directory. To share comics elsewhere, open **LANReading → Filesystem** in Flatseal and add each comic folder under **Other files** with `:ro` at the end, such as `/path/to/Comics:ro`. To limit access to just those folders, disable the `xdg-documents:ro` grant.
 
 Restart LANReading. **Add library folder** starts at **Locations**, which lists the available read-only folders by their full paths. You can also enter a shared folder's full path.
+
+LANReading scans saved folders on startup. **Refresh** scans the folder selected under **Browse**, including its subfolders. Choose **All folders** to refresh every configured folder. **Folders** marks unavailable roots. The library drops their comics and covers until a refresh finds them again. An incomplete refresh keeps entries from locations it couldn’t inspect.
 
 ## Library data on disk
 
@@ -110,7 +116,7 @@ Dotted names describe nested keys in `settings.json`. Omitted keys use the defau
 | `library.startup_folder` | `null` | `null` for All folders or an absolute path to a saved library folder or subfolder |
 | `library.view` | `"list"` | `"list"` or `"thumbnails"`. Thumbnails require **Enable thumbnail view**. |
 | `library.columns` | `["name", "library", "size", "last_modified"]` | Array of visible column IDs chosen from `"name"`, `"library"`, `"size"`, and `"last_modified"`. `[]` uses all four columns. |
-| `library.sort` | `"name"` | `"name"`, `"name_descending"`, `"library"`, `"library_descending"`, `"smallest"`, `"largest"`, `"modified_newest"`, `"modified_oldest"` |
+| `library.sort` | `"name"` | `"name"`, `"name_descending"`, `"comic_title"`, `"library"`, `"library_descending"`, `"smallest"`, `"largest"`, `"modified_newest"`, `"modified_oldest"` |
 | `benchmark.disabled` | `false` | `true` hides both benchmark tabs, `false` shows them |
 | `benchmark.middle` | `"triangle"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
 | `benchmark.right` | `"lanczos3"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
@@ -156,7 +162,7 @@ flowchart TD
     renderer --> display
 ```
 
-The main process sends opened file descriptors over a local Unix socket. The decoder runs under Landlock and seccomp, and the main process validates its replies before uploading textures. [Library](src/library.rs) · [Comic loader](src/comic.rs) · [Desktop](src/desktop.rs) · [Decoder](src/decoder.rs) · [Storage](src/state.rs)
+The main process sends read-only file descriptors over a local Unix socket. The worker enforces Landlock and seccomp before it receives a file. It parses archives, decodes pages, and returns pixel data that the main process checks before uploading textures. [Library](src/library.rs) · [Comic loader](src/comic.rs) · [Desktop](src/desktop.rs) · [Decoder](src/decoder.rs) · [Storage](src/state.rs)
 
 ## Developer launch options
 
@@ -165,9 +171,11 @@ wgpu renders the egui interface with Vulkan. The CPU decodes and downsamples pag
 | Option | Action |
 | --- | --- |
 | `--native-cache` / `--viewport-cache` | Use source-resolution or viewport-sized textures for this launch. |
-| `--check COMIC_OR_IMAGE_FOLDER` | Check that all pages decode. |
+| `--check COMIC_OR_IMAGE_FOLDER` | Diagnostic used mainly by automated tests. Checks supported pages in order and exits at the first failure. Page errors include the page number and reason. Output omits file paths. |
 | `--benchmark-cache roundtrip COMIC` / `--benchmark-cache jumps COMIC` | Print cache timings as CSV. |
 | `--version` / `--help` | Print the version or usage. |
+
+You can run `--check` to troubleshoot a comic. In normal use, Reader reports the page number and reason automatically when a page fails to load.
 
 ## Build and test
 

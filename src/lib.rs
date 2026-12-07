@@ -39,10 +39,10 @@ pub enum Error {
     DecoderStartup,
     #[error("The isolated comic decoder could not enforce its sandbox.")]
     Sandbox,
-    #[error(
-        "The isolated comic decoder stopped responding or sent an invalid reply. Reopen the comic to retry."
-    )]
+    #[error("The isolated comic decoder stopped responding or sent an invalid reply.")]
     DecoderReply,
+    #[error("This comic changed while it was open.")]
+    SourceChanged,
     #[error("Saved app data could not be read. It has been left untouched.")]
     State,
     #[error("Saved settings changed in another window.")]

@@ -1,18 +1,18 @@
 use crate::{
     Error, Result,
     comic::{
-        Comic, DIRECTORY_FLAGS, archive_path, canonical_identity, image_path, natural_cmp, open_at,
-        reopen_library_root,
+        Comic, DIRECTORY_FLAGS, FileStamp, METADATA_FLAGS, archive_path, canonical_identity,
+        image_path, natural_cmp, open_at, reopen_library_root,
     },
 };
-use rustix::fs::{CWD, Dir, FileType, OFlags};
+use rustix::fs::{CWD, Dir, FileType};
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::{OsStr, OsString},
     fs::File,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::SystemTime,
 };
 
@@ -36,9 +36,30 @@ pub struct Entry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     root: PathBuf,
+    cover: CoverStamp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CoverStamp {
+    Archive(FileStamp),
+    Image(OsString, FileStamp),
 }
 
 impl Entry {
+    fn comic_title(&self) -> &str {
+        match self.cover {
+            CoverStamp::Archive(_) => Path::new(&self.name)
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .unwrap_or(&self.name),
+            CoverStamp::Image(..) => &self.name,
+        }
+    }
+
+    pub fn same_cover(&self, other: &Self) -> bool {
+        self.cover == other.cover
+    }
+
     pub fn library_name(&self) -> Cow<'_, str> {
         self.root
             .file_name()
@@ -55,19 +76,97 @@ impl Entry {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Folder {
     pub path: PathBuf,
     pub label: String,
     pub comic_count: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Scan {
     pub entries: Vec<Entry>,
     pub folders: Vec<Folder>,
     pub unavailable_roots: usize,
     pub skipped: usize,
+    unreadable: BTreeSet<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct ScanScope {
+    pub root: PathBuf,
+    pub path: PathBuf,
+}
+
+impl Scan {
+    pub fn incomplete(&self) -> bool {
+        !self.unreadable.is_empty()
+    }
+
+    /// On an incomplete walk, keep records for paths we could not inspect.
+    pub fn merge(&mut self, path: &Path, fresh: Self) {
+        if fresh.unavailable_roots > 0 {
+            *self = fresh;
+            return;
+        }
+        retain_unscanned(
+            &mut self.entries,
+            fresh.entries,
+            path,
+            &fresh.unreadable,
+            |entry| &entry.path,
+        );
+        retain_unscanned(
+            &mut self.folders,
+            fresh.folders,
+            path,
+            &fresh.unreadable,
+            |folder| &folder.path,
+        );
+        self.unavailable_roots = 0;
+    }
+
+    pub fn finish(&mut self) {
+        let mut seen = HashSet::new();
+        self.entries.retain(|entry| seen.insert(entry.path.clone()));
+        seen.clear();
+        self.folders
+            .retain(|folder| seen.insert(folder.path.clone()));
+        self.folders
+            .sort_by(|a, b| natural_cmp(&a.label, &b.label).then_with(|| a.path.cmp(&b.path)));
+        let mut counts = BTreeMap::new();
+        for entry in &self.entries {
+            for folder in entry.path.ancestors() {
+                *counts.entry(folder).or_insert(0) += 1;
+            }
+        }
+        for folder in &mut self.folders {
+            folder.comic_count = counts.get(folder.path.as_path()).copied().unwrap_or(0);
+        }
+    }
+}
+
+fn retain_unscanned<T>(
+    previous: &mut Vec<T>,
+    fresh: Vec<T>,
+    path: &Path,
+    unreadable: &BTreeSet<PathBuf>,
+    key: impl Fn(&T) -> &Path,
+) {
+    if unreadable.is_empty() {
+        previous.retain(|item| !key(item).starts_with(path));
+    } else {
+        let replaced: HashSet<_> = fresh.iter().map(&key).collect();
+        previous.retain(|item| {
+            let item = key(item);
+            !item.starts_with(path)
+                || (!replaced.contains(item)
+                    && item
+                        .ancestors()
+                        .any(|ancestor| unreadable.contains(ancestor)))
+        });
+    }
+    previous.extend(fresh);
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -76,6 +175,7 @@ pub enum Sort {
     #[default]
     Name,
     NameDescending,
+    ComicTitle,
     Library,
     LibraryDescending,
     Smallest,
@@ -87,34 +187,71 @@ pub enum Sort {
 pub fn scan(roots: &[PathBuf]) -> Result<Scan> {
     check_root_count(roots)?;
     let mut result = Scan::default();
-    let mut visited = 0;
-    let mut seen = std::collections::HashSet::new();
-    for root in roots {
-        let Ok(directory) = reopen_library_root(root) else {
-            result.unavailable_roots += 1;
-            continue;
-        };
-        walk(&directory, root, root, 0, &mut visited, &mut result)?;
+    let scopes = roots
+        .iter()
+        .map(|root| ScanScope {
+            root: root.clone(),
+            path: root.clone(),
+        })
+        .collect();
+    for (_, scan) in scan_scopes(scopes) {
+        let scan = scan?;
+        result.entries.extend(scan.entries);
+        result.folders.extend(scan.folders);
+        result.unavailable_roots += scan.unavailable_roots;
+        result.skipped += scan.skipped;
+        result.unreadable.extend(scan.unreadable);
     }
-    result
-        .entries
-        .retain(|entry| seen.insert(entry.path.clone()));
-    seen.clear();
-    result
-        .folders
-        .retain(|folder| seen.insert(folder.path.clone()));
-    result
-        .folders
-        .sort_by(|a, b| natural_cmp(&a.label, &b.label).then_with(|| a.path.cmp(&b.path)));
-    let mut counts = BTreeMap::new();
-    for entry in &result.entries {
-        for folder in entry.path.ancestors() {
-            *counts.entry(folder).or_insert(0) += 1;
+    result.finish();
+    Ok(result)
+}
+
+pub fn scan_scopes(scopes: Vec<ScanScope>) -> Vec<(ScanScope, Result<Scan>)> {
+    let mut visited = 0;
+    let mut indexed = 0;
+    scopes
+        .into_iter()
+        .map(|scope| {
+            let scan = scan_scope(&scope, &mut visited, &mut indexed);
+            (scope, scan)
+        })
+        .collect()
+}
+
+fn scan_scope(scope: &ScanScope, visited: &mut usize, indexed: &mut usize) -> Result<Scan> {
+    let mut result = Scan::default();
+    let relative = scope
+        .path
+        .strip_prefix(&scope.root)
+        .map_err(|_| Error::UnsafePath)?;
+    let Ok(mut directory) = reopen_library_root(&scope.root) else {
+        result.unavailable_roots = 1;
+        return Ok(result);
+    };
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(Error::UnsafePath);
+        };
+        match open_at(&directory, Path::new(name), DIRECTORY_FLAGS) {
+            Ok(subdirectory) => directory = subdirectory,
+            Err(error) => {
+                if !excluded(&error) {
+                    result.unreadable.insert(scope.path.clone());
+                    result.skipped = 1;
+                }
+                return Ok(result);
+            }
         }
     }
-    for folder in &mut result.folders {
-        folder.comic_count = counts.get(folder.path.as_path()).copied().unwrap_or(0);
-    }
+    let mut budget = ScanBudget { visited, indexed };
+    walk(
+        &directory,
+        &scope.path,
+        &scope.root,
+        relative.components().count(),
+        &mut budget,
+        &mut result,
+    )?;
     Ok(result)
 }
 
@@ -161,11 +298,7 @@ pub fn browse_directory(path: &Path, include_archives: bool) -> Result<Directory
         if !archive && !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
             continue;
         }
-        let Ok(file) = open_at(
-            &directory,
-            relative,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        ) else {
+        let Ok(file) = open_at(&directory, relative, METADATA_FLAGS) else {
             continue;
         };
         let Ok(metadata) = file.metadata() else {
@@ -192,12 +325,22 @@ fn open_root(path: &Path) -> Result<(PathBuf, File)> {
     Ok((canonical_identity(path, &directory)?, directory))
 }
 
+struct ScanBudget<'a> {
+    visited: &'a mut usize,
+    indexed: &'a mut usize,
+}
+
+fn excluded(error: &Error) -> bool {
+    matches!(error, Error::ReadOnlyMount | Error::UnsafePath)
+        || matches!(error, Error::Io(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
+}
+
 fn walk(
     directory: &File,
     path: &Path,
     root: &Path,
     depth: usize,
-    visited: &mut usize,
+    budget: &mut ScanBudget<'_>,
     result: &mut Scan,
 ) -> Result<()> {
     if depth > 32 {
@@ -211,6 +354,7 @@ fn walk(
                 result.unavailable_roots += 1;
             } else {
                 result.skipped += 1;
+                result.unreadable.insert(path.to_path_buf());
             }
             return Ok(());
         }
@@ -220,17 +364,27 @@ fn walk(
         label: folder_label(path, root),
         comic_count: 0,
     });
-    let mut image_bytes: Option<u64> = None;
+    let mut image_bytes = 0u64;
     let mut image_modified = None;
-    for item in entries {
-        *visited += 1;
-        if *visited > MAX_SCAN_ENTRIES {
+    let mut cover: Option<(OsString, FileStamp)> = None;
+    let mut incomplete_directory = false;
+    for (offset, item) in entries.enumerate() {
+        *budget.visited += 1;
+        if *budget.visited > MAX_SCAN_ENTRIES {
             return Err(Error::Limit("more than 100,000 scanned entries"));
         }
         let item = match item {
             Ok(item) => item,
+            Err(_) if offset == 0 && depth == 0 => {
+                *result = Scan {
+                    unavailable_roots: 1,
+                    ..Scan::default()
+                };
+                return Ok(());
+            }
             Err(_) => {
                 result.skipped += 1;
+                incomplete_directory = true;
                 continue;
             }
         };
@@ -238,14 +392,15 @@ fn walk(
         if name.as_bytes().starts_with(b".") {
             continue;
         }
-        let entry = match open_at(
-            directory,
-            Path::new(name),
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        ) {
+        let entry_path = path.join(name);
+        let entry = match open_at(directory, Path::new(name), METADATA_FLAGS) {
             Ok(entry) => entry,
-            Err(_) => {
+            Err(error) => {
                 result.skipped += 1;
+                if !excluded(&error) {
+                    incomplete_directory |= image_path(&entry_path);
+                    result.unreadable.insert(entry_path);
+                }
                 continue;
             }
         };
@@ -253,6 +408,8 @@ fn walk(
             Ok(metadata) => metadata,
             Err(_) => {
                 result.skipped += 1;
+                incomplete_directory |= image_path(&entry_path);
+                result.unreadable.insert(entry_path);
                 continue;
             }
         };
@@ -262,36 +419,52 @@ fn walk(
             continue;
         }
         if kind.is_dir() {
-            if let Ok(directory) = open_at(&entry, Path::new("."), DIRECTORY_FLAGS) {
-                walk(
-                    &directory,
-                    &path.join(name),
-                    root,
-                    depth + 1,
-                    visited,
-                    result,
-                )?;
-            } else {
-                result.skipped += 1;
+            match open_at(&entry, Path::new("."), DIRECTORY_FLAGS) {
+                Ok(directory) => walk(&directory, &entry_path, root, depth + 1, budget, result)?,
+                Err(error) => {
+                    result.skipped += 1;
+                    if !excluded(&error) {
+                        result.unreadable.insert(entry_path);
+                    }
+                }
             }
         } else if kind.is_file() {
-            let entry_path = path.join(name);
             if archive_path(&entry_path) {
                 push(
                     entry_path,
                     root,
                     metadata.len(),
                     metadata.modified().ok(),
+                    CoverStamp::Archive(FileStamp::new(&metadata)),
+                    budget.indexed,
                     result,
                 )?;
             } else if image_path(&entry_path) {
-                image_bytes = Some(image_bytes.unwrap_or(0).saturating_add(metadata.len()));
+                image_bytes = image_bytes.saturating_add(metadata.len());
                 image_modified = image_modified.max(metadata.modified().ok());
+                if cover.as_ref().is_none_or(|(first, _)| {
+                    natural_cmp(&name.to_string_lossy(), &first.to_string_lossy())
+                        .then_with(|| name.cmp(first))
+                        .is_lt()
+                }) {
+                    cover = Some((name.to_owned(), FileStamp::new(&metadata)));
+                }
             }
         }
     }
-    if let Some(size) = image_bytes {
-        push(path.to_path_buf(), root, size, image_modified, result)?;
+    if incomplete_directory {
+        result.unreadable.insert(path.to_path_buf());
+    }
+    if let Some((name, stamp)) = cover.filter(|_| !incomplete_directory) {
+        push(
+            path.to_path_buf(),
+            root,
+            image_bytes,
+            image_modified,
+            CoverStamp::Image(name, stamp),
+            budget.indexed,
+            result,
+        )?;
     }
     Ok(())
 }
@@ -301,11 +474,14 @@ fn push(
     root: &Path,
     size: u64,
     modified: Option<SystemTime>,
+    cover: CoverStamp,
+    indexed: &mut usize,
     result: &mut Scan,
 ) -> Result<()> {
-    if result.entries.len() >= MAX_LIBRARY_COMICS {
+    if *indexed >= MAX_LIBRARY_COMICS {
         return Err(Error::Limit("more than 20,000 comics"));
     }
+    *indexed += 1;
     let name = path
         .file_name()
         .unwrap_or_default()
@@ -319,6 +495,7 @@ fn push(
         size,
         modified,
         root: root.to_path_buf(),
+        cover,
     });
     Ok(())
 }
@@ -340,6 +517,7 @@ pub fn sort(entries: &mut [Entry], mode: Sort) {
         match mode {
             Sort::Name => name(),
             Sort::NameDescending => name().reverse(),
+            Sort::ComicTitle => natural_cmp(a.comic_title(), b.comic_title()).then_with(name),
             Sort::Library => library().then_with(name),
             Sort::LibraryDescending => library().reverse().then_with(name),
             Sort::Smallest => a.size.cmp(&b.size).then_with(name),
@@ -364,5 +542,46 @@ pub fn size_label(bytes: u64) -> String {
         format!("{:.1} KiB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_refresh_keeps_unreadable_entries_and_removes_confirmed_deletions() {
+        let temporary = tempfile::tempdir().expect("create test library");
+        let root = temporary.path();
+        let unreadable = root.join("Unreadable shelf");
+        let retained = unreadable.join("Retained.cbz");
+        let removed = root.join("Removed.cbz");
+        let added = root.join("Added.cbz");
+        std::fs::create_dir(&unreadable).expect("create a subfolder");
+        for path in [&retained, &removed] {
+            std::fs::write(path, []).expect("write indexable fixture");
+        }
+        let mut cached = scan(&[root.to_path_buf()]).expect("index the library");
+        std::fs::remove_file(&removed).expect("remove the comic in the accessible folder");
+        std::fs::write(&added, []).expect("add a comic in the accessible folder");
+        let mut fresh = scan(&[root.to_path_buf()]).expect("refresh the library");
+        // Model a directory read failure during the refresh.
+        fresh
+            .entries
+            .retain(|entry| !entry.path.starts_with(&unreadable));
+        fresh
+            .folders
+            .retain(|folder| !folder.path.starts_with(&unreadable));
+        fresh.unreadable.insert(unreadable.clone());
+        cached.merge(root, fresh);
+        assert_eq!(cached.entries.len(), 2);
+        assert!(cached.entries.iter().any(|entry| entry.path == retained));
+        assert!(cached.entries.iter().any(|entry| entry.path == added));
+        assert!(
+            cached
+                .folders
+                .iter()
+                .any(|folder| folder.path == unreadable)
+        );
     }
 }

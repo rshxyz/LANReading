@@ -17,6 +17,12 @@
   <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="1.0.3" date="2026-12-07">
+      <description>
+        <p>Refresh one library folder or all folders. Unavailable folders stay listed in Folders while their comics and covers are removed. Retry a page after a decoder failure or reopen a comic when Reader detects a file change.</p>
+        <p>Press R in Reader to open a random comic from the selected folder or all folders. Comic title A–Z sorts numbered issues by title before the archive extension.</p>
+      </description>
+    </release>
     <release version="1.0.2" date="2026-12-07">
       <description><p>Share the configured Documents directory read-only by default. The in-app picker lists Documents and any additional read-only folders.</p></description>
     </release>

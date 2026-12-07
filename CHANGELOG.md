@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.3
+
+- Press **R** in Reader to open a random comic from the selected folder or from all libraries. The search text has no effect.
+- Add **Comic title A–Z** to put an unnumbered comic before numbered issues by comparing titles before archive extensions.
+- Refresh the selected library folder and its subfolders, or scan every root with **All folders**. Remove comics and covers when a root becomes unavailable. Keep last-known entries from unreadable locations during a partial refresh.
+- Retry a page with a fresh decoder when the worker stops, and reopen a comic when a source change is detected during a read.
+- Include the page number in `--check` errors for automated tests and troubleshooting.
+
 ## 1.0.2
 
 - Grant read-only Documents access by default. The in-app picker lists the configured Documents directory and other read-only folder grants.

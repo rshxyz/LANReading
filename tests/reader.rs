@@ -312,8 +312,13 @@ fn cli_validation_keeps_paths_out_of_output_and_writes_no_profile_files() {
     fs::create_dir(&profile).expect("create disposable profile");
     let valid = root.path().join("private-comic-fixture.cbz");
     let invalid = root.path().join("private-damaged-fixture.cbz");
+    let invalid_page = root.path().join("private-page-fixture.cbz");
     let page = png(2, 3, [7, 8, 9, 255]);
     archive(&valid, &[("page.png", &page)]);
+    archive(
+        &invalid_page,
+        &[("01.png", &page), ("02.png", b"damaged page")],
+    );
     fs::write(&invalid, b"invalid archive").expect("write invalid fixture");
 
     let check = |path: &Path| {
@@ -339,6 +344,13 @@ fn cli_validation_keeps_paths_out_of_output_and_writes_no_profile_files() {
     assert_eq!(
         failure.stderr,
         b"The archive is damaged or uses an unsupported compression method.\n"
+    );
+    let failure = check(&invalid_page);
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(failure.stdout.is_empty());
+    assert_eq!(
+        failure.stderr,
+        "Page 2 — This image is damaged or uses an unsupported format.\n".as_bytes()
     );
     assert!(
         fs::read_dir(&profile)
@@ -411,7 +423,7 @@ fn rejects_zip_page_bytes_with_a_bad_checksum() {
 }
 
 #[test]
-fn another_comic_opens_after_a_decoder_exits_mid_session() {
+fn a_decoder_exit_can_be_retried_on_the_same_archive() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().expect("create temporary directory");
@@ -428,6 +440,18 @@ fn another_comic_opens_after_a_decoder_exits_mid_session() {
     archive(&interrupted, &[("page.png", &page)]);
     let comic = Comic::open_with_decoder(&interrupted, &failing).expect("worker opens archive");
     assert!(matches!(comic.read_page(0), Err(Error::DecoderReply)));
+    fs::remove_file(&failing).expect("remove exited decoder fixture");
+    std::os::unix::fs::symlink(decoder(), &failing).expect("use the real decoder for the retry");
+    assert!(matches!(comic.read_page(0), Err(Error::DecoderReply)));
+    let target = lanreading::comic::RasterTarget::Fit([12, 12]);
+    assert_eq!(
+        comic
+            .retry_page_raster(0, target)
+            .expect("retry spawn and decode")
+            .pixels
+            .dimensions(),
+        (2, 3)
+    );
 
     let next = root.path().join("next.cbz");
     archive(&next, &[("page.png", &page)]);
@@ -438,6 +462,47 @@ fn another_comic_opens_after_a_decoder_exits_mid_session() {
             .expect("decode next comic")
             .dimensions(),
         (2, 3)
+    );
+}
+
+#[test]
+fn detects_changes_to_open_sources_and_can_reopen_them() {
+    let root = tempfile::tempdir().expect("create fixture directory");
+    let path = root.path().join("mutable.cbz");
+    let page = png(2, 3, [7, 8, 9, 255]);
+    archive(&path, &[("page.png", &page)]);
+    let fixed = FileTimes::new().set_modified(UNIX_EPOCH);
+    fs::File::open(&path)
+        .expect("open the archive fixture")
+        .set_times(fixed)
+        .expect("set a stable modification time");
+    let comic = open(&path).expect("open archive");
+    let bytes = fs::read(&path).expect("read original archive");
+    fs::write(&path, bytes).expect("overwrite the open archive inode");
+    fs::File::open(&path)
+        .expect("open the overwritten archive")
+        .set_times(fixed)
+        .expect("restore its modification time");
+    assert!(matches!(comic.read_page(0), Err(Error::SourceChanged)));
+    let target = lanreading::comic::RasterTarget::Fit([12, 12]);
+    assert!(matches!(
+        comic.retry_page_raster(0, target),
+        Err(Error::SourceChanged)
+    ));
+    assert!(open(&path).expect("reopen archive").read_page(0).is_ok());
+
+    let image_path = root.path().join("page.png");
+    fs::write(&image_path, page).expect("write original loose image");
+    let comic = open(root.path()).expect("open image folder");
+    fs::write(&image_path, png(3, 2, [6, 5, 4, 255])).expect("replace loose image bytes");
+    assert!(matches!(comic.read_page(0), Err(Error::SourceChanged)));
+    assert_eq!(
+        open(root.path())
+            .expect("reopen image folder")
+            .read_page(0)
+            .expect("read updated image")
+            .dimensions(),
+        (3, 2)
     );
 }
 
@@ -468,8 +533,6 @@ fn folder_reader_rejects_a_page_replaced_by_a_symlink() {
 fn reports_image_dimensions_and_page_size_limits() {
     let root = tempfile::tempdir().expect("create temporary directory");
     let page = root.path().join("page.png");
-    fs::write(&page, []).expect("create indexable page");
-    let comic = open(root.path()).expect("open image folder");
     for ((width, height), expected) in [
         (
             (32_769u32, 1u32),
@@ -499,6 +562,7 @@ fn reports_image_dimensions_and_page_size_limits() {
         crc.update(&header[12..29]);
         header[29..33].copy_from_slice(&crc.sum().to_be_bytes());
         fs::write(&page, header).expect("write a PNG header beyond the image limits");
+        let comic = open(root.path()).expect("open image folder");
         let error = comic.read_page(0).expect_err("reject oversized dimensions");
         assert!(matches!(
             error,
@@ -514,6 +578,7 @@ fn reports_image_dimensions_and_page_size_limits() {
     let file = fs::File::create(page).expect("replace image");
     let bytes = 90 * 1024 * 1024;
     file.set_len(bytes).expect("set oversize length");
+    let comic = open(root.path()).expect("open oversize image folder");
     let error = comic.read_page(0).expect_err("reject oversized page");
     assert!(matches!(
         error,
@@ -608,7 +673,7 @@ fn library_uses_only_selected_folders_and_sorts_by_name_and_size() {
     let series = root.path().join("Series");
     fs::create_dir(&series).expect("create series directory");
     let first = series.join("Issue 10.cbz");
-    let second = series.join("Issue 2.cbz");
+    let second = series.join("Issue 2.zip");
     fs::write(&first, [0; 3]).expect("write first entry");
     fs::write(&second, [0; 5]).expect("write second entry");
     fs::write(series.join("Excluded.cbr"), [0; 9]).expect("write excluded entry");
@@ -623,6 +688,56 @@ fn library_uses_only_selected_folders_and_sorts_by_name_and_size() {
     assert_eq!(scan.entries[0].path, first);
     sort(&mut scan.entries, Sort::Name);
     assert_eq!(scan.entries[0].path, second);
+}
+
+#[test]
+fn library_sorts_filenames_and_comic_titles_separately() {
+    let root = tempfile::tempdir().expect("create temporary library");
+    for name in [
+        "Whatever 10.zip",
+        "Whatever 2.zip",
+        "Whatever.zip",
+        "Whatever 9.cbz",
+        "Whatever 10.cbz",
+    ] {
+        fs::write(root.path().join(name), []).expect("write indexable archive");
+    }
+    let image_folder = root.path().join("Whatever 2.cbz");
+    fs::create_dir(&image_folder).expect("create image folder with a dotted name");
+    fs::write(image_folder.join("1.png"), []).expect("write indexable page");
+
+    let mut scan = scan(&[root.path().to_path_buf()]).expect("index the library");
+    let filename_order = [
+        "Whatever 2.cbz",
+        "Whatever 2.zip",
+        "Whatever 9.cbz",
+        "Whatever 10.cbz",
+        "Whatever 10.zip",
+        "Whatever.zip",
+    ];
+    let title_order = [
+        "Whatever.zip",
+        "Whatever 2.zip",
+        "Whatever 2.cbz",
+        "Whatever 9.cbz",
+        "Whatever 10.cbz",
+        "Whatever 10.zip",
+    ];
+    let mut filename_descending = filename_order;
+    filename_descending.reverse();
+    for (mode, expected) in [
+        (Sort::Name, filename_order),
+        (Sort::NameDescending, filename_descending),
+        (Sort::ComicTitle, title_order),
+    ] {
+        sort(&mut scan.entries, mode);
+        let names: Vec<_> = scan
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, expected, "sort mode {mode:?}");
+    }
 }
 
 #[test]

@@ -2,6 +2,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
+    num::NonZeroUsize,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -20,10 +21,11 @@ use eframe::egui::{
 use lanreading::{
     APP_NAME, Error, Result,
     comic::{Comic, MAX_IMAGE_SIDE, PageRaster, RasterTarget, Scaler, fitted_dimensions},
-    library::{self, Entry, Folder, Scan, Sort},
+    library::{self, Entry, Folder, Scan, ScanScope, Sort},
     reading::Position,
     state::{self, LibraryIndex, ReadingProgress},
 };
+use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
 mod cache_experiment;
@@ -581,6 +583,7 @@ impl Pick {
     }
 }
 
+#[derive(Clone)]
 enum OpenSource {
     Selected(PathBuf),
     Library(Entry),
@@ -672,8 +675,16 @@ struct PageLoad {
 
 impl PageLoad {
     fn read(comic: &Comic, page: usize, target: RasterTarget) -> Result<Self> {
+        Self::decode(comic, page, target, false)
+    }
+
+    fn decode(comic: &Comic, page: usize, target: RasterTarget, retry: bool) -> Result<Self> {
         let start = Instant::now();
-        let raster = comic.read_page_raster(page, target)?;
+        let raster = if retry {
+            comic.retry_page_raster(page, target)?
+        } else {
+            comic.read_page_raster(page, target)?
+        };
         let elapsed = start.elapsed();
         Ok(Self {
             image: texture_from_raster(raster),
@@ -767,6 +778,11 @@ struct PageJob {
     job: Job<Result<PageLoad>>,
 }
 
+struct LibraryScan {
+    job: Job<Vec<(ScanScope, Result<Scan>)>>,
+    forgotten_roots: BTreeSet<PathBuf>,
+}
+
 #[derive(Default)]
 struct ScrollPageTurn {
     pending: Option<(bool, f64)>,
@@ -845,6 +861,7 @@ pub struct ReaderApp {
     cover_job: Option<CoverJob>,
     entries: Vec<Entry>,
     roots: Vec<PathBuf>,
+    snapshots: BTreeMap<PathBuf, Scan>,
     folders: Vec<Folder>,
     folder: Option<PathBuf>,
     startup_folder: Option<PathBuf>,
@@ -861,16 +878,20 @@ pub struct ReaderApp {
     show_full_path: bool,
     confirm_clear: bool,
     notice: Option<String>,
-    pending_scan: bool,
-    scan: Option<Job<Result<Scan>>>,
+    pending_scans: BTreeMap<PathBuf, PathBuf>,
+    scan: Option<LibraryScan>,
     file_picker: Option<FilePicker>,
     comic: Option<Arc<Comic>>,
+    open_source: Option<OpenSource>,
+    reopen_page: Option<usize>,
     pending_open: Option<OpenSource>,
     opening: Option<PathBuf>,
     failed_open: Option<(PathBuf, Error)>,
     open: Option<Job<(u64, Result<Comic>)>>,
     generation: u64,
     pages: Option<PageJob>,
+    page_failure: Option<(usize, Error)>,
+    retry_page: Option<usize>,
     textures: BTreeMap<usize, Rendered>,
     cache_override: Option<CacheMode>,
     source_sizing: bool,
@@ -1025,6 +1046,7 @@ impl ReaderApp {
             cover_job: None,
             entries: Vec::new(),
             roots,
+            snapshots: BTreeMap::new(),
             folders: Vec::new(),
             folder: startup_folder.clone(),
             startup_folder,
@@ -1049,16 +1071,20 @@ impl ReaderApp {
             show_full_path: settings.privacy.show_full_path,
             confirm_clear: false,
             notice,
-            pending_scan: false,
+            pending_scans: BTreeMap::new(),
             scan: None,
             file_picker: None,
             comic: None,
+            open_source: None,
+            reopen_page: None,
             pending_open: None,
             opening: None,
             failed_open: None,
             open: None,
             generation: 0,
             pages: None,
+            page_failure: None,
+            retry_page: None,
             textures: BTreeMap::new(),
             cache_override: None,
             source_sizing: settings.reader.source_sizing,
@@ -1082,7 +1108,7 @@ impl ReaderApp {
             hidden_bars: settings.reader.hidden_bars,
         };
         if !app.roots.is_empty() {
-            app.refresh(ctx);
+            app.refresh_all(ctx);
         }
         if let Some(path) = startup {
             app.open(ctx, OpenSource::Selected(path));
@@ -1134,7 +1160,7 @@ impl ReaderApp {
                 }
                 Ok(path) => {
                     if !self.roots.contains(&path) {
-                        self.roots.push(path);
+                        self.roots.push(path.clone());
                         if self.remember
                             && let Err(error) = self.update_index()
                         {
@@ -1143,7 +1169,8 @@ impl ReaderApp {
                     }
                     self.folders_dialog_open = false;
                     self.set_library_view(ctx, true);
-                    self.refresh(ctx);
+                    self.queue_scan(&path, &path);
+                    self.start_scan(ctx);
                 }
                 Err(error) => self.report(error),
             },
@@ -1157,18 +1184,175 @@ impl ReaderApp {
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
-        if self.scan.is_some() {
-            self.pending_scan = true;
-            return;
+        if let Some(path) = self.folder.clone() {
+            let roots = self.roots.clone();
+            for root in roots {
+                if path.starts_with(&root) {
+                    self.queue_scan(&root, &path);
+                } else if root.starts_with(&path) {
+                    self.queue_scan(&root, &root);
+                }
+            }
+            self.start_scan(ctx);
+        } else {
+            self.refresh_all(ctx);
         }
-        if self.roots.is_empty() {
-            self.entries.clear();
-            self.folders.clear();
+    }
+
+    fn refresh_all(&mut self, ctx: &egui::Context) {
+        for root in &self.roots {
+            self.pending_scans.insert(root.clone(), root.clone());
+        }
+        self.start_scan(ctx);
+    }
+
+    fn queue_scan(&mut self, root: &Path, path: &Path) {
+        let queued = self
+            .pending_scans
+            .entry(root.to_path_buf())
+            .or_insert_with(|| path.to_path_buf());
+        if !path.starts_with(&*queued) {
+            *queued = if queued.starts_with(path) { path } else { root }.to_path_buf();
+        }
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        if self.scan.is_none() && !self.pending_scans.is_empty() {
+            let scopes = std::mem::take(&mut self.pending_scans)
+                .into_iter()
+                .map(|(root, path)| ScanScope { root, path })
+                .collect();
+            self.scan = Some(LibraryScan {
+                job: Job::start(ctx, move || library::scan_scopes(scopes)),
+                forgotten_roots: BTreeSet::new(),
+            });
+        }
+    }
+
+    fn update_library_view(&mut self) {
+        let mut view = Scan::default();
+        for root in &self.roots {
+            if let Some(snapshot) = self.snapshots.get(root) {
+                view.entries.extend(snapshot.entries.iter().cloned());
+                view.folders.extend(snapshot.folders.iter().cloned());
+            }
+        }
+        view.finish();
+        library::sort(&mut view.entries, self.sort);
+        let previous: BTreeMap<_, _> = self
+            .entries
+            .iter()
+            .map(|entry| (&entry.path, entry))
+            .collect();
+        let current: BTreeMap<_, _> = view
+            .entries
+            .iter()
+            .map(|entry| (&entry.path, entry))
+            .collect();
+        self.covers.retain(|path, cover| {
+            cover.texture.is_some()
+                && previous
+                    .get(path)
+                    .zip(current.get(path))
+                    .is_some_and(|(old, new)| old.same_cover(new))
+        });
+        self.entries = view.entries;
+        self.folders = view.folders;
+        if self
+            .folder
+            .as_ref()
+            .is_some_and(|path| !self.folders.iter().any(|folder| &folder.path == path))
+        {
             self.folder = None;
-            return;
         }
-        let roots = self.roots.clone();
-        self.scan = Some(Job::start(ctx, move || library::scan(&roots)));
+        self.reset_cover_queue();
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        let Some(result) = self.scan.as_ref().and_then(|scan| scan.job.ready()) else {
+            return;
+        };
+        let Some(active) = self.scan.take() else {
+            return;
+        };
+        match result {
+            Ok(scans) => {
+                let mut skipped = 0;
+                let mut incomplete = false;
+                let mut error = None;
+                let mut updated = false;
+                let mut unavailable = Vec::new();
+                for (scope, result) in scans {
+                    if active.forgotten_roots.contains(&scope.root)
+                        || !self.roots.contains(&scope.root)
+                    {
+                        continue;
+                    }
+                    let fresh = match result {
+                        Ok(fresh) => fresh,
+                        Err(failure) => {
+                            error = Some(failure);
+                            continue;
+                        }
+                    };
+                    skipped += fresh.skipped;
+                    incomplete |= fresh.incomplete();
+                    if fresh.unavailable_roots != 0 {
+                        unavailable.push(scope.root.clone());
+                    }
+                    let mut snapshot = self.snapshots.get(&scope.root).cloned().unwrap_or_default();
+                    snapshot.merge(&scope.path, fresh);
+                    let (entries, folders) = self
+                        .snapshots
+                        .iter()
+                        .filter(|(root, _)| *root != &scope.root)
+                        .fold(
+                            (snapshot.entries.len(), snapshot.folders.len()),
+                            |(entries, folders), (_, other)| {
+                                (entries + other.entries.len(), folders + other.folders.len())
+                            },
+                        );
+                    if entries > library::MAX_LIBRARY_COMICS || folders > library::MAX_SCAN_ENTRIES
+                    {
+                        error = Some(Error::Limit("total library size"));
+                        continue;
+                    }
+                    self.snapshots.insert(scope.root, snapshot);
+                    updated = true;
+                }
+                for root in &unavailable {
+                    for (ancestor, snapshot) in &mut self.snapshots {
+                        if ancestor != root && root.starts_with(ancestor) {
+                            snapshot
+                                .entries
+                                .retain(|entry| !entry.path.starts_with(root));
+                            snapshot
+                                .folders
+                                .retain(|folder| !folder.path.starts_with(root));
+                        }
+                    }
+                }
+                if updated {
+                    self.update_library_view();
+                    self.notice = if !unavailable.is_empty() {
+                        Some("Some library folders are unavailable. Check Folders and refresh All folders after restoring access.".into())
+                    } else if incomplete {
+                        Some("Library refresh was incomplete. Previously listed entries in unreadable locations were kept.".into())
+                    } else if skipped > 0 {
+                        Some(format!(
+                            "Skipped {skipped} inaccessible or unsupported entries."
+                        ))
+                    } else {
+                        None
+                    };
+                }
+                if let Some(error) = error {
+                    self.report(error);
+                }
+            }
+            Err(error) => self.report(error),
+        }
+        self.start_scan(ctx);
     }
 
     fn update_index(&mut self) -> Result<()> {
@@ -1277,9 +1461,12 @@ impl ReaderApp {
 
     fn forget_folder(&mut self, ctx: &egui::Context, root: &Path) {
         self.roots.retain(|path| path != root);
+        self.snapshots.remove(root);
+        self.pending_scans.remove(root);
+        if let Some(scan) = &mut self.scan {
+            scan.forgotten_roots.insert(root.to_path_buf());
+        }
         let covered = |path: &Path| self.roots.iter().any(|root| path.starts_with(root));
-        self.entries.retain(|entry| covered(&entry.path));
-        self.folders.retain(|folder| covered(&folder.path));
         if self.folder.as_ref().is_some_and(|path| !covered(path)) {
             self.folder = None;
         }
@@ -1295,8 +1482,8 @@ impl ReaderApp {
         {
             self.report(error);
         }
-        self.invalidate_covers();
-        self.refresh(ctx);
+        self.update_library_view();
+        ctx.request_repaint();
     }
 
     fn data_path(&self, filename: &str) -> Result<PathBuf> {
@@ -1322,6 +1509,10 @@ impl ReaderApp {
         self.stop_cover_batch();
         self.generation = self.generation.wrapping_add(1);
         self.comic = None;
+        self.open_source = Some(source.clone());
+        self.reopen_page = None;
+        self.page_failure = None;
+        self.retry_page = None;
         self.textures.clear();
         self.plan = PagePlan::default();
         self.preload_blocked = None;
@@ -1332,6 +1523,16 @@ impl ReaderApp {
         self.failed_open = None;
         self.notice = None;
         self.start_open(ctx);
+    }
+
+    fn reopen(&mut self, ctx: &egui::Context) {
+        if let Some(source) = self.open_source.clone() {
+            let page = self
+                .reopen_page
+                .or(self.comic.as_ref().map(|_| self.position.page));
+            self.open(ctx, source);
+            self.reopen_page = page;
+        }
     }
 
     fn start_open(&mut self, ctx: &egui::Context) {
@@ -1357,6 +1558,26 @@ impl ReaderApp {
         if let Some(entry) = adjacent.cloned() {
             self.open(ctx, OpenSource::Library(entry));
         }
+    }
+
+    fn open_random_comic(&mut self, ctx: &egui::Context) {
+        if self.opening.is_some() {
+            return;
+        }
+        let current = self.comic.as_ref().map(|comic| comic.path.as_path());
+        let candidates: Vec<_> =
+            filtered_library_entries(&self.entries, self.folder.as_deref(), "")
+                .filter(|entry| Some(entry.path.as_path()) != current)
+                .collect();
+        let Some(count) = NonZeroUsize::new(candidates.len()) else {
+            self.notice = Some("No other comics in the selected library folders.".into());
+            return;
+        };
+        let Some(index) = random_index(count) else {
+            self.notice = Some("Could not choose a random comic.".into());
+            return;
+        };
+        self.open(ctx, OpenSource::Library(candidates[index].clone()));
     }
 
     fn set_page(&mut self, page: usize) {
@@ -1456,8 +1677,12 @@ impl ReaderApp {
     }
 
     fn invalidate_covers(&mut self) {
-        self.cover_generation = self.cover_generation.wrapping_add(1);
         self.covers.clear();
+        self.reset_cover_queue();
+    }
+
+    fn reset_cover_queue(&mut self) {
+        self.cover_generation = self.cover_generation.wrapping_add(1);
         self.cover_targets.clear();
         self.stop_cover_batch();
     }
@@ -1698,35 +1923,7 @@ impl ReaderApp {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(result) = Job::poll(&mut self.scan) {
-            if self.pending_scan {
-                self.pending_scan = false;
-                self.refresh(ctx);
-            } else {
-                match result.and_then(|result| result) {
-                    Ok(scan) => {
-                        self.entries = scan.entries;
-                        self.folders = scan.folders;
-                        if self.folder.as_ref().is_some_and(|path| {
-                            !self.folders.iter().any(|folder| &folder.path == path)
-                        }) {
-                            self.folder = None;
-                        }
-                        self.invalidate_covers();
-                        library::sort(&mut self.entries, self.sort);
-                        if scan.unavailable_roots > 0 {
-                            self.notice = Some("Some library folders are unavailable. Use Add library folder to restore access.".into());
-                        } else if scan.skipped > 0 {
-                            self.notice = Some(format!(
-                                "Skipped {} inaccessible or unsupported entries.",
-                                scan.skipped
-                            ));
-                        }
-                    }
-                    Err(error) => self.report(error),
-                }
-            }
-        }
+        self.poll_scan(ctx);
         if let Some(result) = Job::poll(&mut self.open) {
             match result {
                 Ok((generation, result)) if generation == self.generation => match result {
@@ -1748,7 +1945,11 @@ impl ReaderApp {
 
     fn show_comic(&mut self, comic: Comic) {
         self.reload_saved_progress();
-        let page = self.last_page(&comic.path).unwrap_or_default();
+        let page = self
+            .reopen_page
+            .take()
+            .or_else(|| self.last_page(&comic.path))
+            .unwrap_or_default();
         self.position.set(page, comic.page_count());
         self.jump = self.position.page + 1;
         self.comic = Some(Arc::new(comic));
@@ -1987,13 +2188,25 @@ impl ReaderApp {
         let Some(comic) = &self.comic else { return };
         let count = comic.page_count();
         let visible = self.position.page_range(count);
+        let result = result.and_then(|result| result);
+        if let Err(
+            error @ (Error::DecoderReply
+            | Error::DecoderLaunch
+            | Error::DecoderStartup
+            | Error::Sandbox
+            | Error::SourceChanged),
+        ) = result
+        {
+            self.page_failure = Some((index, error));
+            return;
+        }
         if !self.preload.cached_range(&visible, count).contains(&index) {
             return;
         }
         if self.preload_blocked.is_some_and(|(page, _)| page == index) {
             self.preload_blocked = None;
         }
-        let page = match result.and_then(|result| result) {
+        let page = match result {
             Ok(load) => {
                 let bytes = load.image.pixels.pixels.len() * std::mem::size_of::<egui::Color32>();
                 let mut available = self.cache_available(budget, index);
@@ -2047,27 +2260,35 @@ impl ReaderApp {
         self.plan = plan;
         let cached = self.preload.cached_range(&visible, count);
         self.textures.retain(|index, _| cached.contains(index));
-        if self.pages.is_some() {
+        if self.pages.is_some() || self.page_failure.is_some() {
             return;
         }
         let exact = self.precise_viewport() && (visible.len() == 1 || plan.spread.is_some());
-        let Some(index) = preload_order(&visible, cached).find(|&page| {
-            !self.textures.get(&page).is_some_and(|image| {
-                image.fits(plan.target(page), exact && visible.contains(&page))
+        let retry = self.retry_page;
+        let Some(index) = retry.or_else(|| {
+            preload_order(&visible, cached).find(|&page| {
+                !self.textures.get(&page).is_some_and(|image| {
+                    image.fits(plan.target(page), exact && visible.contains(&page))
+                })
             })
         }) else {
             self.preload_blocked = None;
             return;
         };
         // Keep displaying the last texture while the window or zoom is changing.
-        if exact && visible.contains(&index) && self.textures.contains_key(&index) {
+        if retry.is_none()
+            && exact
+            && visible.contains(&index)
+            && self.textures.contains_key(&index)
+        {
             let delay = TEXTURE_SETTLE_DELAY.saturating_sub(self.plan_changed.elapsed());
             if !delay.is_zero() {
                 ctx.request_repaint_after(delay);
                 return;
             }
         }
-        if let Some((blocked, bytes)) = self.preload_blocked
+        if retry.is_none()
+            && let Some((blocked, bytes)) = self.preload_blocked
             && index == blocked
             && !visible.contains(&index)
         {
@@ -2081,12 +2302,13 @@ impl ReaderApp {
             }
         }
         let target = plan.target(index);
+        let retry = self.retry_page.take().is_some();
         self.pages = Some(PageJob {
             generation: self.generation,
             index,
             mode: self.cache_mode(),
             target,
-            job: Job::start(ctx, move || PageLoad::read(&comic, index, target)),
+            job: Job::start(ctx, move || PageLoad::decode(&comic, index, target, retry)),
         });
     }
 
@@ -2117,6 +2339,23 @@ impl ReaderApp {
             if self.benchmark.shortcuts(ctx) {
                 self.browse_benchmark(ctx);
             }
+            return;
+        }
+        if ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::R,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                        ..
+                    }
+                )
+            })
+        }) {
+            self.open_random_comic(ctx);
             return;
         }
         let comic_direction = ctx.input_mut(|input| {
@@ -2287,16 +2526,29 @@ impl ReaderApp {
 
     fn reader_errors(&mut self, ui: &mut egui::Ui) {
         if let Some((path, error)) = &self.failed_open {
+            let mut reopen = false;
             let dismiss = top_bar(ui, "reader-errors", true, |ui| {
                 let label = comic_error_label(ui, path, None, error);
                 inset_label(ui, label);
+                if matches!(
+                    error,
+                    Error::SourceChanged
+                        | Error::DecoderReply
+                        | Error::DecoderLaunch
+                        | Error::DecoderStartup
+                ) {
+                    reopen = ui.small_button("Reopen comic").clicked();
+                }
                 let dismiss = ui.small_button("Dismiss");
                 dismiss.clicked() && !dismiss.double_clicked()
             });
-            if dismiss {
+            if reopen {
+                self.reopen(ui.ctx());
+            } else if dismiss {
                 self.failed_open = None;
             }
         } else if let Some(comic) = &self.comic {
+            let mut recovery = None;
             let mut errors = self
                 .visible_pages()
                 .into_iter()
@@ -2305,14 +2557,36 @@ impl ReaderApp {
                     _ => None,
                 })
                 .peekable();
-            if errors.peek().is_some() {
+            if self.page_failure.is_some() || errors.peek().is_some() {
                 top_bar(ui, "reader-errors", true, |ui| {
+                    if let Some((page, error)) = &self.page_failure {
+                        let label =
+                            comic_error_label(ui, &comic.page_file_path(*page), Some(*page), error);
+                        inset_label(ui, label);
+                        let changed = matches!(error, Error::SourceChanged);
+                        let action = if changed {
+                            "Reopen comic"
+                        } else {
+                            "Retry page"
+                        };
+                        if !matches!(error, Error::Sandbox) && ui.small_button(action).clicked() {
+                            recovery = Some((changed, *page));
+                        }
+                    }
                     for (page, error) in errors {
                         let label =
                             comic_error_label(ui, &comic.page_file_path(page), Some(page), error);
                         inset_label(ui, label);
                     }
                 });
+            }
+            match recovery {
+                Some((true, _)) => self.reopen(ui.ctx()),
+                Some((false, page)) => {
+                    self.page_failure = None;
+                    self.retry_page = Some(page);
+                }
+                None => {}
             }
         }
     }
@@ -2896,10 +3170,12 @@ impl ReaderApp {
                             x += MISSING_PAGE_SIDE * scale;
                         }
                         None => {
-                            ui.put(
-                                egui::Rect::from_min_size(egui::pos2(x, y), Vec2::splat(28.0)),
-                                egui::Spinner::new(),
-                            );
+                            if self.page_failure.is_none() {
+                                ui.put(
+                                    egui::Rect::from_min_size(egui::pos2(x, y), Vec2::splat(28.0)),
+                                    egui::Spinner::new(),
+                                );
+                            }
                             x += MISSING_PAGE_SIDE * scale;
                         }
                     }
@@ -2968,11 +3244,16 @@ impl ReaderApp {
                                         .iter()
                                         .find(|folder| &folder.path == root)
                                         .map(|folder| folder.comic_count);
-                                    ui.weak(match count {
-                                        Some(count) => comic_count_label(count),
-                                        None if self.scan.is_some() => "Scanning…".to_owned(),
-                                        None => "Unavailable".to_owned(),
-                                    });
+                                    let status = if self.snapshots.get(root).is_some_and(|scan| scan.unavailable_roots != 0) {
+                                        "Unavailable".to_owned()
+                                    } else if let Some(count) = count {
+                                        comic_count_label(count)
+                                    } else if self.scan.is_some() {
+                                        "Scanning…".to_owned()
+                                    } else {
+                                        "Not scanned".to_owned()
+                                    };
+                                    ui.weak(status);
                                     if ui
                                         .small_button("Forget")
                                         .on_hover_text("Remove this folder from the library. The desktop manages file access separately.")
@@ -3309,6 +3590,22 @@ fn filtered_library_entries<'a>(
                 || entry.name.to_lowercase().contains(&query)
                 || entry.folder.to_lowercase().contains(&query))
     })
+}
+
+fn random_index(count: NonZeroUsize) -> Option<usize> {
+    let count = count.get();
+    // Use a multiple of the count so each index has the same chance.
+    let cutoff = usize::MAX - usize::MAX % count;
+    let mut bytes = [0; size_of::<usize>()];
+    loop {
+        if getrandom(&mut bytes[..], GetRandomFlags::empty()).ok()? != bytes.len() {
+            return None;
+        }
+        let value = usize::from_ne_bytes(bytes);
+        if value < cutoff {
+            return Some(value % count);
+        }
+    }
 }
 
 fn folder_combo(
@@ -3844,6 +4141,78 @@ mod tests {
     }
 
     #[test]
+    fn random_comic_shortcut_uses_the_folder_and_excludes_search_and_current_comic() {
+        let directory = tempfile::tempdir().expect("temporary library");
+        let shelf = directory.path().join("Shelf");
+        let current = shelf.join("Current comic");
+        let nested = shelf.join("Series");
+        let next = nested.join("Issue 10.zip");
+        let other = directory.path().join("Other shelf");
+        let across = other.join("Issue 100.cbz");
+        for folder in [&current, &nested, &other] {
+            std::fs::create_dir_all(folder).expect("create library fixtures");
+        }
+        for path in [current.join("1.png"), next.clone(), across.clone()] {
+            std::fs::write(path, []).expect("write indexable comic or page");
+        }
+        let entries = library::scan(&[shelf.clone(), other])
+            .expect("scan both shelves")
+            .entries;
+        let ctx = egui::Context::default();
+        let new_reader = || {
+            let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+            app.entries.clone_from(&entries);
+            app.query = "current comic".into();
+            app.set_library_view(&ctx, false);
+            app.show_comic(Comic::open(&current).expect("open current comic"));
+            app
+        };
+        let press_r = |app: &mut ReaderApp, modifiers| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: [true, false]
+                        .map(|pressed| egui::Event::Key {
+                            key: Key::R,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        })
+                        .to_vec(),
+                    ..Default::default()
+                },
+                |ui| app.shortcuts(ui.ctx()),
+            );
+            output.textures_delta.clear();
+        };
+
+        let mut selected = new_reader();
+        selected.folder = Some(current.clone());
+        press_r(&mut selected, egui::Modifiers::NONE);
+        assert!(selected.opening.is_none());
+        assert_eq!(selected.comic.as_ref().expect("still open").path, current);
+        assert_eq!(
+            selected.notice.as_deref(),
+            Some("No other comics in the selected library folders.")
+        );
+
+        selected.folder = Some(shelf);
+        press_r(&mut selected, egui::Modifiers::CTRL);
+        assert!(selected.opening.is_none());
+        press_r(&mut selected, egui::Modifiers::NONE);
+        assert_eq!(selected.opening.as_deref(), Some(next.as_path()));
+
+        let mut all_folders = new_reader();
+        all_folders.entries.retain(|entry| entry.path != next);
+        all_folders.set_library_view(&ctx, true);
+        press_r(&mut all_folders, egui::Modifiers::NONE);
+        assert!(all_folders.opening.is_none());
+        all_folders.set_library_view(&ctx, false);
+        press_r(&mut all_folders, egui::Modifiers::NONE);
+        assert_eq!(all_folders.opening.as_deref(), Some(across.as_path()));
+    }
+
+    #[test]
     fn saved_library_reopens_after_reselecting_an_unavailable_folder() {
         let directory = tempfile::tempdir().expect("temporary library");
         let root = directory.path().join("Comics");
@@ -3860,19 +4229,6 @@ mod tests {
         let settings = directory.path().join("config/settings.json");
         let new_app =
             || ReaderApp::with_storage(&ctx, None, Some(storage.clone()), Some(settings.clone()));
-        let finish_scan = |app: &mut ReaderApp| {
-            if let Some(job) = app.scan.take() {
-                let result = job
-                    .0
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("scan completed");
-                let (tx, rx) = mpsc::channel();
-                tx.send(result).expect("deliver scan result");
-                app.scan = Some(Job(rx));
-                app.poll(&ctx);
-            }
-        };
-
         let mut first = new_app();
         first.roots = vec![root.clone(), other_root.clone()];
         first.toggle_remember(true);
@@ -3880,7 +4236,7 @@ mod tests {
         std::fs::rename(&root, &inaccessible).expect("make the saved folder unavailable");
 
         let mut reopened = new_app();
-        finish_scan(&mut reopened);
+        finish_library_scan(&ctx, &mut reopened);
         assert_eq!(reopened.roots, [root.clone(), other_root.clone()]);
         assert_eq!(reopened.entries.len(), 1);
         assert_eq!(reopened.entries[0].path, other_comic);
@@ -3894,7 +4250,7 @@ mod tests {
 
         std::fs::rename(&inaccessible, &root).expect("restore folder access");
         reopened.select_path(&ctx, Pick::Library, root.clone());
-        finish_scan(&mut reopened);
+        finish_library_scan(&ctx, &mut reopened);
         assert_eq!(reopened.entries.len(), 2);
         assert_eq!(reopened.roots, [root, other_root]);
         assert_eq!(reopened.index.revision, revision);
@@ -4035,7 +4391,11 @@ mod tests {
         assert_eq!(start().sort, Sort::Largest);
         let _ = render(&mut app, Some(labels["Largest file first"].center()));
         let labels = render(&mut app, None);
-        let _ = render(&mut app, Some(labels["Name A–Z"].center()));
+        let _ = render(&mut app, Some(labels["Comic title A–Z"].center()));
+        let labels = render(&mut app, None);
+        assert_eq!(start().sort, Sort::ComicTitle);
+        assert!(labels["Comic title A–Z"].right() < labels["Columns"].left());
+        let _ = render(&mut app, Some(labels["Name"].center()));
         let labels = render(&mut app, None);
         assert_eq!(start().sort, Sort::Name);
         assert!(chevron_points_up(&mut app, labels["Name"]));
@@ -4192,6 +4552,174 @@ mod tests {
         }
     }
 
+    fn finish_library_scan(ctx: &egui::Context, app: &mut ReaderApp) {
+        while let Some(mut scan) = app.scan.take() {
+            let result = scan
+                .job
+                .0
+                .recv_timeout(Duration::from_secs(5))
+                .expect("scan completed");
+            let (tx, rx) = mpsc::channel();
+            tx.send(result).expect("deliver scan result");
+            scan.job = Job(rx);
+            app.scan = Some(scan);
+            app.poll(ctx);
+        }
+    }
+
+    #[test]
+    fn selected_refresh_replaces_its_subtree_and_preserves_other_covers() {
+        let ctx = egui::Context::default();
+        let temporary = tempfile::tempdir().expect("library fixtures");
+        let shelf = temporary.path().join("Shelf");
+        let series = shelf.join("Series");
+        let extra = series.join("Extras");
+        let other = temporary.path().join("Other");
+        std::fs::create_dir_all(&extra).expect("series subtree");
+        std::fs::create_dir(&other).expect("other root");
+        let changed = extra.join("Changed.cbz");
+        let removed = series.join("Removed.cbz");
+        let added = series.join("Added.cbz");
+        let sibling = shelf.join("Sibling.cbz");
+        let unrelated = other.join("Unrelated.cbz");
+        for file in [&changed, &removed, &sibling, &unrelated] {
+            std::fs::write(file, [1]).expect("indexable comic");
+        }
+        let fixed_time = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH);
+        std::fs::File::open(&changed)
+            .expect("open comic fixture")
+            .set_times(fixed_time)
+            .expect("set its original modification time");
+
+        let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+        app.roots.push(shelf.clone());
+        app.refresh_all(&ctx);
+        finish_library_scan(&ctx, &mut app);
+        let cover = || CachedCover {
+            texture: Some(ctx.load_texture(
+                "test cover",
+                ColorImage::filled([1, 1], egui::Color32::BLACK),
+                TextureOptions::LINEAR,
+            )),
+            last_used: 1,
+        };
+        app.covers
+            .extend([&changed, &removed, &sibling].map(|path| (path.clone(), cover())));
+        std::fs::write(&sibling, [2, 3]).expect("change an unselected sibling");
+        app.select_path(&ctx, Pick::Library, other.clone());
+        finish_library_scan(&ctx, &mut app);
+        let size = |app: &ReaderApp, path: &Path| {
+            app.entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .expect("find the indexed comic")
+                .size
+        };
+        assert_eq!(
+            size(&app, &sibling),
+            1,
+            "adding a folder must not scan the earlier root"
+        );
+        app.covers.insert(unrelated.clone(), cover());
+
+        std::fs::write(&unrelated, [4, 5]).expect("change a different root");
+        std::fs::write(&changed, [6]).expect("same-size update");
+        std::fs::File::open(&changed)
+            .expect("open the updated comic")
+            .set_times(fixed_time)
+            .expect("restore the modification time");
+        std::fs::remove_file(&removed).expect("remove an indexed comic");
+        std::fs::write(&added, [7]).expect("add a comic to the series");
+        app.folder = Some(series.clone());
+        app.refresh(&ctx);
+        finish_library_scan(&ctx, &mut app);
+
+        assert_eq!(app.folder.as_deref(), Some(series.as_path()));
+        assert_eq!(size(&app, &sibling), 1);
+        assert_eq!(size(&app, &unrelated), 1);
+        assert_eq!(size(&app, &added), 1);
+        assert!(!app.entries.iter().any(|entry| entry.path == removed));
+        assert!(!app.covers.contains_key(&changed));
+        assert!(!app.covers.contains_key(&removed));
+        assert!(app.covers.contains_key(&sibling));
+        assert!(app.covers.contains_key(&unrelated));
+        assert_eq!(
+            app.folders
+                .iter()
+                .find(|folder| folder.path == series)
+                .expect("the series is still indexed")
+                .comic_count,
+            2
+        );
+
+        app.folder = None;
+        app.refresh(&ctx);
+        finish_library_scan(&ctx, &mut app);
+        assert_eq!(size(&app, &sibling), 2);
+        assert_eq!(size(&app, &unrelated), 2);
+    }
+
+    #[test]
+    fn unplugged_library_releases_entries_and_ignores_late_covers_until_refresh() {
+        let ctx = egui::Context::default();
+        let temporary = tempfile::tempdir().expect("library fixtures");
+        let root = temporary.path().join("Shelf");
+        let unplugged = temporary.path().join("Unplugged");
+        std::fs::create_dir(&root).expect("initial library");
+        let comic = root.join("Issue.cbz");
+        std::fs::write(&comic, []).expect("indexable comic");
+        let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+        app.thumbnail_view_enabled = true;
+        app.select_path(&ctx, Pick::Library, root.clone());
+        finish_library_scan(&ctx, &mut app);
+        app.covers.insert(
+            comic.clone(),
+            CachedCover {
+                texture: None,
+                last_used: 1,
+            },
+        );
+        let generation = app.cover_generation;
+        let (finish_cover, results) = mpsc::channel();
+        app.cover_job = Some(CoverJob::new(results));
+        std::fs::rename(&root, &unplugged).expect("unplug library");
+        app.folder = Some(root.clone());
+        app.refresh(&ctx);
+        finish_library_scan(&ctx, &mut app);
+
+        assert_eq!(app.roots.as_slice(), std::slice::from_ref(&root));
+        assert_eq!(app.snapshots[&root].unavailable_roots, 1);
+        assert!(app.snapshots[&root].entries.is_empty());
+        assert!(app.entries.is_empty() && app.covers.is_empty() && app.folders.is_empty());
+        assert!(app.folder.is_none());
+        finish_cover
+            .send((generation, comic.clone(), Err(Error::Image)))
+            .expect("late cover result");
+        app.poll_covers(&ctx);
+        assert!(app.covers.is_empty());
+        app.folders_dialog_open = true;
+        let render = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut warmup = ctx.run_ui(render(), |ui| app.folders_dialog(ui.ctx()));
+        warmup.textures_delta.clear();
+        let mut output = ctx.run_ui(render(), |ui| app.folders_dialog(ui.ctx()));
+        output.textures_delta.clear();
+        text_shape(&output, "Unavailable");
+
+        std::fs::rename(&unplugged, &root).expect("restore library access");
+        app.poll(&ctx);
+        assert!(app.entries.is_empty());
+        app.refresh(&ctx);
+        finish_library_scan(&ctx, &mut app);
+        assert_eq!(app.entries[0].path, comic);
+        assert_eq!(app.snapshots[&root].unavailable_roots, 0);
+    }
+
     #[test]
     fn an_in_flight_scan_cannot_restore_a_forgotten_library_folder() {
         let ctx = egui::Context::default();
@@ -4205,14 +4733,26 @@ mod tests {
         let old_scan = library::scan(&app.roots).expect("scan the original library");
         assert_eq!(old_scan.entries.len(), 1);
         let (finish_scan, scan) = mpsc::channel();
-        app.scan = Some(Job(scan));
+        app.scan = Some(LibraryScan {
+            job: Job(scan),
+            forgotten_roots: BTreeSet::new(),
+        });
         app.forget_folder(&ctx, &root);
-        assert!(app.pending_scan);
         assert!(app.roots.is_empty() && app.folder.is_none());
 
-        assert!(finish_scan.send(Ok(old_scan)).is_ok());
+        assert!(
+            finish_scan
+                .send(vec![(
+                    ScanScope {
+                        root: root.clone(),
+                        path: root
+                    },
+                    Ok(old_scan)
+                )])
+                .is_ok()
+        );
         app.poll(&ctx);
-        assert!(app.scan.is_none() && !app.pending_scan);
+        assert!(app.scan.is_none() && app.pending_scans.is_empty());
         assert!(app.roots.is_empty() && app.entries.is_empty() && app.folders.is_empty());
         assert!(app.notice.is_none());
     }
@@ -4308,6 +4848,90 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing text {text}"))
+    }
+
+    #[test]
+    fn a_decoder_failure_pauses_preload_until_the_page_is_retried() {
+        let folder = tempfile::tempdir().expect("temporary image folder");
+        for name in ["01.png", "02.png"] {
+            image::RgbaImage::from_pixel(12, 18, image::Rgba([64, 60, 96, 255]))
+                .save(folder.path().join(name))
+                .expect("write image");
+        }
+        let ctx = egui::Context::default();
+        let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+        app.set_library_view(&ctx, false);
+        app.show_comic(Comic::open(folder.path()).expect("open test comic"));
+        app.set_page(1);
+        app.zoom = 1.4;
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(Error::DecoderReply))
+            .expect("simulate decoder loss");
+        app.pages = Some(PageJob {
+            generation: app.generation,
+            index: 1,
+            target: RasterTarget::Fit([200, 200]),
+            mode: app.cache_mode(),
+            job: Job(rx),
+        });
+        app.poll(&ctx);
+        let viewport = egui::vec2(900.0, 640.0);
+        app.queue_pages(&ctx, viewport);
+        assert!(app.pages.is_none(), "preload must wait for explicit retry");
+
+        let frame = |app: &mut ReaderApp, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.header(ui);
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        frame(&mut app, Vec::new());
+        let position = text_shape(&frame(&mut app, Vec::new()), "Retry page")
+            .visual_bounding_rect()
+            .center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(position),
+                click(true),
+                click(false),
+            ],
+        );
+        assert_eq!(app.retry_page, Some(1));
+        assert!(app.page_failure.is_none());
+        app.queue_pages(&ctx, viewport);
+        let mut retry = app.pages.take().expect("the retry was queued");
+        assert_eq!(retry.index, 1);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(PageLoad {
+            image: PageImage {
+                pixels: ColorImage::filled([12, 18], egui::Color32::BLACK),
+                original: egui::vec2(12.0, 18.0),
+                downsampler: None,
+            },
+            elapsed: Duration::ZERO,
+        }))
+        .expect("deliver successful retry result");
+        retry.job = Job(rx);
+        app.pages = Some(retry);
+        app.poll(&ctx);
+        assert!(matches!(app.textures.get(&1), Some(Rendered::Image(_))));
+        assert_eq!(app.position.page, 1);
+        assert!((app.zoom - 1.4).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -4976,17 +5600,9 @@ mod tests {
         assert!(!app.folders_dialog_open);
         assert!(app.library_view);
         assert_eq!(app.roots, [books]);
-        let scan = app.scan.take().map(|job| {
-            job.0
-                .recv_timeout(Duration::from_secs(2))
-                .expect("scan completed")
-                .expect("scan succeeded")
-        });
-        let entries = scan
-            .as_ref()
-            .map_or(app.entries.as_slice(), |scan| scan.entries.as_slice());
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].path, app.roots[0].join("Issue.cbz"));
+        finish_library_scan(&ctx, &mut app);
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].path, app.roots[0].join("Issue.cbz"));
         let labels = render(&mut app, Vec::new());
 
         let _ = render(&mut app, click(labels["Reader"].center()));
