@@ -13,22 +13,26 @@ Simple, minimal, auditable, private, and security-minded. Reading stays local, a
 
 <table>
   <tr>
-    <td>
-      <strong>Default view</strong><br>
+    <th width="50%">Default view</th>
+    <th width="50%">Library list</th>
+  </tr>
+  <tr>
+    <td valign="top">
       <a href="assets/screenshots/default.png"><img src="assets/screenshots/default.png" width="360" alt="LANReading on first launch with an empty library"></a>
     </td>
-    <td>
-      <strong>Library list</strong><br>
+    <td valign="top">
       <a href="assets/screenshots/library-list.png"><img src="assets/screenshots/library-list.png" width="360" alt="Library list with comic names, file sizes, and modification dates"></a>
     </td>
   </tr>
   <tr>
-    <td>
-      <strong>Library thumbnails</strong><br>
+    <th>Library thumbnails</th>
+    <th>Reader</th>
+  </tr>
+  <tr>
+    <td valign="top">
       <a href="assets/screenshots/library-thumbnails.png"><img src="assets/screenshots/library-thumbnails.png" width="360" alt="Library thumbnail grid showing Frank Reade Library covers"></a>
     </td>
-    <td>
-      <strong>Reader</strong><br>
+    <td valign="top">
       <a href="assets/screenshots/reader.png"><img src="assets/screenshots/reader.png" width="360" alt="Reader displaying the cover of Frank Reade Library issue 1"></a>
     </td>
   </tr>
