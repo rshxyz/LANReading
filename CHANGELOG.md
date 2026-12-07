@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.5
+
+- Update `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 before publishing the Flatpak.
+
 ## 1.0.4
 
 - Include the version and architecture in Flatpak filenames.

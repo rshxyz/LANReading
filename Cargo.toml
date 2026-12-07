@@ -1,6 +1,6 @@
 [package]
 name = "lanreading"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
@@ -21,7 +21,7 @@ rawzip = "0.5.3"
 rustix = { version = "1", features = ["fs", "net", "process", "rand"] }
 seccompiler = "0.5"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tempfile = "3"
 thiserror = "2"
 # Enable only the Vulkan backend of the wgpu renderer used by eframe.

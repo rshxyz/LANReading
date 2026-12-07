@@ -16,7 +16,7 @@ Download the versioned x86-64 Flatpak. The bundle uses Freedesktop 26.08 and req
 Use the filename of the version you downloaded.
 
 ```sh
-flatpak install --user --bundle --or-update ./LANReading-1.0.4-x86_64.flatpak
+flatpak install --user --bundle --or-update ./LANReading-1.0.5-x86_64.flatpak
 flatpak run org.local.LANReading//stable
 ```
 
