@@ -7,14 +7,15 @@ regular file descriptors. The desktop, kernel, Flatpak runtime, and host allocat
 configuration are trusted. Reading activity stays in memory by default.
 The desktop and decoder disable core dumps before loading private data.
 The bundle grants a Wayland socket, DRI device access, and read-only access to
-Home. The in-app file browser uses existing filesystem permissions. In the
-Flatpak, comic and library paths require read-only mounts, checked on each
-opened source descriptor. Saved library roots reopen without following symlinks.
+the configured Documents directory. The in-app file browser uses existing
+filesystem permissions. In the Flatpak, comic and library paths require
+read-only mounts, checked on each opened source descriptor. Saved library roots
+reopen without following symlinks.
 The mount policy also rejects document portal paths
 with per-item read-only access.
 
-See [Share a folder with Flatpak](README.md#share-a-folder-with-flatpak) to narrow
-the home grant to specific read-only library folders.
+See [Share a folder with Flatpak](README.md#share-a-folder-with-flatpak) to grant
+access to specific read-only library folders.
 
 On GitHub, use the project's **Security → Report a vulnerability** form to
 report privately. If the form is unavailable, open an issue asking for a private

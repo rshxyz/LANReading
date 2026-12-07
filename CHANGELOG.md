@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- Grant read-only Documents access by default. The in-app picker lists the configured Documents directory and other read-only folder grants.
+
 ## 1.0.1
 
 - Show comic failures in red with the affected path. Report the measured file size, width, height, or total pixel count when it exceeds a limit.

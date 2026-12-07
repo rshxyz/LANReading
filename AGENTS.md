@@ -7,7 +7,7 @@ See `NOTICE` for the project's source history and credits.
 - Keep core/archive/library code independent of egui.
 - Preserve `COPYING.txt` and upstream attribution.
 - English only. The desktop app runs in Flatpak on Wayland.
-- The Flatpak grants read-only home access. Avoid broader filesystem grants.
+- The Flatpak grants read-only access to the configured Documents directory. Avoid broader default filesystem grants.
 - No runtime network, shell command execution, or telemetry.
 - Default sessions must not write reading history, progress, thumbnails, or page caches.
 - Library persistence requires an explicit user action.

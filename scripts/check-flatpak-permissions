@@ -16,7 +16,7 @@ command=lanreading
 [Context]
 sockets=wayland;
 devices=dri;
-filesystems=home:ro;
+filesystems=xdg-documents:ro;
 
 [Environment]
 MESA_SHADER_CACHE_DISABLE=true"

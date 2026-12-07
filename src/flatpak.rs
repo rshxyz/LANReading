@@ -1,7 +1,8 @@
 use crate::{Error, Result};
-use rustix::fs::{StatVfsMountFlags, fstatvfs};
+use rustix::fs::{Mode, OFlags, StatVfsMountFlags, fstatvfs, open};
 use std::{
     fs, io,
+    io::Read,
     os::fd::AsFd,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -29,13 +30,59 @@ pub fn read_only_folder_grants(home: &Path) -> Vec<PathBuf> {
     if !in_application_sandbox() {
         return Vec::new();
     }
-    fs::read_to_string("/.flatpak-info").map_or_else(
-        |_| Vec::new(),
-        |metadata| parse_read_only_folder_grants(&metadata, home),
-    )
+    let Ok(metadata) = fs::read_to_string("/.flatpak-info") else {
+        return Vec::new();
+    };
+    let documents = read_documents_directory(home);
+    parse_read_only_folder_grants(&metadata, home, documents.as_deref())
 }
 
-fn parse_read_only_folder_grants(metadata: &str, home: &Path) -> Vec<PathBuf> {
+fn read_documents_directory(home: &Path) -> Option<PathBuf> {
+    let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME")?);
+    if !config.is_absolute() {
+        return None;
+    }
+    let fd = open(
+        config.join("user-dirs.dirs"),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = fs::File::from(fd);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    const MAX_BYTES: u64 = 16 * 1024;
+    let mut contents = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut contents)
+        .ok()?;
+    if contents.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    parse_documents_directory(&contents, home)
+}
+
+fn parse_documents_directory(config: &str, home: &Path) -> Option<PathBuf> {
+    // Flatpak exposes user-dirs.dirs inside the sandbox. Interpret the path as data.
+    let value = config.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("XDG_DOCUMENTS_DIR=\"")?
+            .strip_suffix('"')
+    })?;
+    let path = if let Some(relative) = value.strip_prefix("$HOME/") {
+        home.join(relative.trim_start_matches('/'))
+    } else {
+        PathBuf::from(value)
+    };
+    (path.is_absolute() && path != home).then_some(path)
+}
+
+fn parse_read_only_folder_grants(
+    metadata: &str,
+    home: &Path,
+    documents: Option<&Path>,
+) -> Vec<PathBuf> {
     let Some(filesystems) = metadata
         .lines()
         .skip_while(|line| *line != "[Context]")
@@ -53,7 +100,9 @@ fn parse_read_only_folder_grants(metadata: &str, home: &Path) -> Vec<PathBuf> {
             ';' => {
                 if let Some(grant) = item.strip_suffix(":ro") {
                     let path = Path::new(grant);
-                    if path.is_absolute() {
+                    if grant == "xdg-documents" {
+                        grants.extend(documents.map(Path::to_path_buf));
+                    } else if path.is_absolute() {
                         grants.push(path.to_path_buf());
                     } else if let Some(relative) = grant.strip_prefix("~/")
                         && home.is_absolute()
@@ -99,9 +148,43 @@ mod tests {
     fn reads_explicit_read_only_folder_grants_from_context() {
         let info = "[Context]\nfilesystems=!home;/comics:ro;~/manga:ro;/read\\;only:ro;/write:rw;/comics:ro;\n[Other]\nfilesystems=/other:ro;\n";
         assert_eq!(
-            parse_read_only_folder_grants(info, Path::new("/example/home")),
+            parse_read_only_folder_grants(info, Path::new("/example/home"), None),
             ["/comics", "/example/home/manga", "/read;only"].map(PathBuf::from),
         );
+    }
+
+    #[test]
+    fn resolves_configured_documents_only_when_the_alias_is_read_only() {
+        let home = Path::new("/example/home");
+        let config =
+            "XDG_DOWNLOAD_DIR=\"/outside/downloads\"\nXDG_DOCUMENTS_DIR=\"/other/Comic shelf\"\n";
+        let expected = PathBuf::from("/other/Comic shelf");
+        let documents = parse_documents_directory(config, home);
+        assert_eq!(documents.as_ref(), Some(&expected));
+        for (grant, wanted) in [
+            ("xdg-documents:ro", vec![expected]),
+            ("xdg-documents", vec![]),
+            ("xdg-documents:rw", vec![]),
+            ("!xdg-documents", vec![]),
+        ] {
+            let metadata = format!("[Context]\nfilesystems={grant};\n");
+            assert_eq!(
+                parse_read_only_folder_grants(&metadata, home, documents.as_deref()),
+                wanted
+            );
+        }
+        assert_eq!(
+            parse_documents_directory("XDG_DOCUMENTS_DIR=\"$HOME/My Documents\"", home),
+            Some(home.join("My Documents"))
+        );
+        for config in [
+            "XDG_DOCUMENTS_DIR=\"$HOME/\"",
+            "XDG_DOCUMENTS_DIR=\"/example/home\"",
+            "XDG_DOCUMENTS_DIR=\"relative\"",
+            "XDG_DOWNLOAD_DIR=\"/outside/downloads\"",
+        ] {
+            assert_eq!(parse_documents_directory(config, home), None);
+        }
     }
 
     #[cfg(feature = "flatpak")]

@@ -33,10 +33,7 @@ cleanup() {
         fi
     done
     if [[ -n $home_fixture_dir ]]; then
-        if [[ -e $home_fixture_dir/comic.cbz ]]; then
-            unlink "$home_fixture_dir/comic.cbz"
-        fi
-        rmdir "$home_fixture_dir"
+        rm -rf -- "$home_fixture_dir"
     fi
     rm -rf -- "$check_dir"
 }
@@ -182,15 +179,25 @@ run_session check "$library/images" "${read_mount[@]}" --unset-env=LD_PRELOAD
 printf 'Archive and image folder opened on a read-only mount with LD_PRELOAD unset.\n'
 
 home_fixture_dir=$(mktemp -d "$HOME/.lanreading-flatpak-check.XXXXXXXX")
+documents_dir="$home_fixture_dir/Comic shelf"
+host_config="$check_dir/host-config"
+mkdir "$documents_dir" "$host_config"
+printf 'XDG_DOCUMENTS_DIR="%s"\n' "$documents_dir" > "$host_config/user-dirs.dirs"
+cp -- "$fixture" "$documents_dir/comic.cbz"
 cp -- "$fixture" "$home_fixture_dir/comic.cbz"
-run_session check "$home_fixture_dir/comic.cbz" --unset-env=LD_PRELOAD
-isolated_flatpak run --die-with-parent --unset-env=LD_PRELOAD --command=sh "$ref" \
-    -eu -c 'test ! -w "$1"; test ! -w "$1/comic.cbz"; test -w "$XDG_CONFIG_HOME"' \
-    sh "$home_fixture_dir"
-printf 'Default home access is read-only and app configuration is writable.\n'
-run_session check "$home_fixture_dir/comic.cbz" --unset-env=LD_PRELOAD \
-    --nofilesystem=home --filesystem="$home_fixture_dir:ro"
-printf 'A specific read-only folder grant works with the Home grant removed.\n'
+XDG_CONFIG_HOME="$host_config" run_session check "$documents_dir/comic.cbz" --unset-env=LD_PRELOAD
+XDG_CONFIG_HOME="$host_config" isolated_flatpak run --die-with-parent --unset-env=LD_PRELOAD --command=sh "$ref" \
+    -eu -c '
+        grep -Fqx "XDG_DOCUMENTS_DIR=\"$1\"" "$XDG_CONFIG_HOME/user-dirs.dirs"
+        test ! -w "$1"
+        test ! -w "$1/comic.cbz"
+        test ! -e "$2"
+        test -w "$XDG_CONFIG_HOME"
+    ' sh "$documents_dir" "$home_fixture_dir/comic.cbz"
+printf 'The configured Documents folder is read-only and other Home files are hidden by default.\n'
+XDG_CONFIG_HOME="$host_config" run_session check "$fixture" --unset-env=LD_PRELOAD \
+    --nofilesystem=xdg-documents "${read_mount[@]}"
+printf 'A specific read-only folder grant works with the Documents grant removed.\n'
 
 if isolated_flatpak run --die-with-parent "${read_mount[@]}" --unset-env=LD_PRELOAD \
     --command=sh "$ref" -c 'printf test > "$1/write-check"' sh "$library" 2>/dev/null; then

@@ -3145,7 +3145,7 @@ impl ReaderApp {
             ui.weak("Renderer · wgpu (Vulkan)");
             ui.add_space(6.0);
             ui.strong("Security");
-            ui.label("The Flatpak can read your home directory. The file browser and library only open items on read-only mounts. An isolated Landlock and seccomp decoder accepts only read-only regular files and enforces archive and image limits.");
+            ui.label("The Flatpak can read your configured Documents directory by default. The file browser and library only open items on read-only mounts. An isolated Landlock and seccomp decoder accepts only read-only regular files and enforces archive and image limits.");
             ui.add_space(6.0);
             ui.strong("Privacy");
             ui.label("Saving library folders and reading positions is opt-in. Pages and cover previews stay in memory. The app uses no network or telemetry.");
@@ -4134,6 +4134,87 @@ mod tests {
             .expect("disable thumbnail view");
         assert!(app.covers.is_empty());
         assert_eq!(start().library_layout, LibraryView::List);
+    }
+
+    #[test]
+    fn superseded_comic_open_cannot_replace_the_latest_selection() {
+        let ctx = egui::Context::default();
+        let directory = tempfile::tempdir().expect("temporary comics");
+        let earlier = directory.path().join("Earlier");
+        let latest = directory.path().join("Latest");
+        for path in [&earlier, &latest] {
+            std::fs::create_dir(path).expect("create image folder");
+            std::fs::write(path.join("page.png"), []).expect("indexable page");
+        }
+
+        for old_reply in [
+            Some(Ok(Comic::open(&earlier).expect("open earlier comic"))),
+            Some(Err(Error::Archive)),
+            None,
+        ] {
+            let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+            let (finish_old, old) = mpsc::channel();
+            let old_generation = app.generation;
+            app.opening = Some(earlier.clone());
+            app.open = Some(Job(old));
+
+            app.open(&ctx, OpenSource::Selected(latest.clone()));
+            assert!(app.pending_open.is_some());
+            assert!(!app.library_view);
+            if let Some(reply) = old_reply {
+                finish_old
+                    .send((old_generation, reply))
+                    .expect("finish superseded open");
+            }
+            drop(finish_old);
+            app.poll(&ctx);
+
+            assert!(app.pending_open.is_none());
+            assert_eq!(app.opening.as_deref(), Some(latest.as_path()));
+            assert!(app.comic.is_none() && app.failed_open.is_none() && app.notice.is_none());
+            let reply = app
+                .open
+                .take()
+                .expect("the latest selection started")
+                .0
+                .recv_timeout(Duration::from_secs(2))
+                .expect("latest open completed");
+            let (finish_new, new) = mpsc::channel();
+            finish_new.send(reply).expect("deliver the latest result");
+            app.open = Some(Job(new));
+            app.poll(&ctx);
+
+            assert!(app.open.is_none() && app.opening.is_none() && app.failed_open.is_none());
+            assert_eq!(
+                app.comic.as_ref().map(|comic| comic.path.as_path()),
+                Some(latest.as_path())
+            );
+        }
+    }
+
+    #[test]
+    fn an_in_flight_scan_cannot_restore_a_forgotten_library_folder() {
+        let ctx = egui::Context::default();
+        let directory = tempfile::tempdir().expect("temporary library");
+        let root = directory.path().to_path_buf();
+        std::fs::write(root.join("sample.cbz"), []).expect("indexable comic");
+
+        let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+        app.roots.push(root.clone());
+        app.folder = Some(root.clone());
+        let old_scan = library::scan(&app.roots).expect("scan the original library");
+        assert_eq!(old_scan.entries.len(), 1);
+        let (finish_scan, scan) = mpsc::channel();
+        app.scan = Some(Job(scan));
+        app.forget_folder(&ctx, &root);
+        assert!(app.pending_scan);
+        assert!(app.roots.is_empty() && app.folder.is_none());
+
+        assert!(finish_scan.send(Ok(old_scan)).is_ok());
+        app.poll(&ctx);
+        assert!(app.scan.is_none() && !app.pending_scan);
+        assert!(app.roots.is_empty() && app.entries.is_empty() && app.folders.is_empty());
+        assert!(app.notice.is_none());
     }
 
     #[test]
