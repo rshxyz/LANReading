@@ -11,10 +11,12 @@ Simple, minimal, auditable, private, and security-minded. Reading stays local, a
 
 ## Install the Flatpak
 
-Get `org.local.LANReading.stable.flatpak` from [GitHub Releases](https://github.com/rshxyz/LANReading/releases). The bundle uses Freedesktop 26.08 and requires x86-64 Linux, Wayland, Vulkan, Landlock ABI 6 or newer, and seccomp.
+Download the versioned x86-64 Flatpak. The bundle uses Freedesktop 26.08 and requires x86-64 Linux, Wayland, Vulkan, Landlock ABI 6 or newer, and seccomp. [GitHub Releases](https://github.com/rshxyz/LANReading/releases)
+
+Use the filename of the version you downloaded.
 
 ```sh
-flatpak install --user --bundle --or-update ./org.local.LANReading.stable.flatpak
+flatpak install --user --bundle --or-update ./LANReading-1.0.4-x86_64.flatpak
 flatpak run org.local.LANReading//stable
 ```
 
@@ -76,6 +78,8 @@ Settings are saved as you change them.
 The Flatpak grants read-only access to your configured Documents directory. To share comics elsewhere, open **LANReading → Filesystem** in Flatseal and add each comic folder under **Other files** with `:ro` at the end, such as `/path/to/Comics:ro`. To limit access to just those folders, disable the `xdg-documents:ro` grant.
 
 Restart LANReading. **Add library folder** starts at **Locations**, which lists the available read-only folders by their full paths. You can also enter a shared folder's full path.
+
+Browse to the folder you want and select **Add this folder**. A folder with comics and no subfolders can be added directly.
 
 LANReading scans saved folders on startup. **Refresh** scans the folder selected under **Browse**, including its subfolders. Choose **All folders** to refresh every configured folder. **Folders** marks unavailable roots. The library drops their comics and covers until a refresh finds them again. An incomplete refresh keeps entries from locations it couldn’t inspect.
 
@@ -191,7 +195,7 @@ scripts/sdk-cargo test --offline --locked
 
 ### Installed Flatpak checks
 
-Run `scripts/build-flatpak` to build `dist/org.local.LANReading.stable.flatpak` locally.
+Run `scripts/build-flatpak` to build `dist/LANReading-<version>-<arch>.flatpak` locally.
 Run `scripts/check-flatpak BUNDLE` to verify permissions, the decoder, and a fresh profile in a disposable installation. Add `--wayland-smoke` for an automated software Vulkan check or `--desktop` to try the picker and reader yourself.
 
 ### Prepare a GitHub release

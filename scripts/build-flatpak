@@ -38,6 +38,8 @@ if [[ $# -ge 1 && $1 == --release ]]; then
 elif [[ $# != 0 ]]; then
     usage
 fi
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+bundle="LANReading-$version-$arch.flatpak"
 staging=$(mktemp -d "$project/.flatpak-build.XXXXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 export LANREADING_REMAP_BUILD_PATHS=1
@@ -50,7 +52,6 @@ if $release; then
     export LANREADING_TARGET_DIR="$staging/target"
     mkdir "$staging/release"
     rustc_version=$(scripts/sdk-cargo --rustc-version)
-    version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
 else
     export LANREADING_TARGET_DIR="${LANREADING_TARGET_DIR:-$project/target/flatpak}"
 fi
@@ -126,7 +127,6 @@ else
     cat "$staging/export.log" >&2
     exit 1
 fi
-bundle="$app.$branch.flatpak"
 if $release; then
     if [[ -n $fingerprint ]]; then
         flatpak build-update-repo "${sign_options[@]}" --title='LANReading' --default-branch="$branch" \
@@ -143,6 +143,7 @@ if $release; then
     cat > "$staging/release/build-info.txt" <<EOF
 source=$revision
 version=$version
+bundle=$bundle
 sdk=$sdk_ref
 sdk_commit=$LANREADING_SDK_COMMIT
 runtime=$platform_ref

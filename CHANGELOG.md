@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.4
+
+- Include the version and architecture in Flatpak filenames.
+- Clarify that a library folder with no subfolders can still be added.
+
 ## 1.0.3
 
 - Press **R** in Reader to open a random comic from the selected folder or from all libraries. The search text has no effect.

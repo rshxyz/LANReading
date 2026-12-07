@@ -93,7 +93,7 @@ impl FilePicker {
             let browse = ui.scope(|ui| {
                 ui.set_height((ctx.content_rect().height() * 0.52).clamp(120.0, 380.0));
                 match &self.listing {
-                    Some(Ok(listing)) => Self::show_entries(ui, listing),
+                    Some(Ok(listing)) => Self::show_entries(ui, listing, self.purpose),
                     Some(Err(error)) => {
                         ui.label(error.to_string());
                         ui.label("Grant access to the folder as read-only in Flatseal.");
@@ -216,9 +216,18 @@ impl FilePicker {
         action
     }
 
-    fn show_entries(ui: &mut egui::Ui, listing: &DirectoryListing) -> Option<Action> {
-        if listing.entries.is_empty() {
-            ui.label("No matching files or folders.");
+    fn show_entries(
+        ui: &mut egui::Ui,
+        listing: &DirectoryListing,
+        purpose: Pick,
+    ) -> Option<Action> {
+        if listing.entries.is_empty() && !listing.truncated {
+            let message = if matches!(purpose, Pick::Library) {
+                "No subfolders to browse. You can add this folder."
+            } else {
+                "No matching files or folders."
+            };
+            ui.label(message);
         }
         if listing.truncated {
             ui.label("This folder has more entries. You can enter an exact path above.");
@@ -362,7 +371,12 @@ mod tests {
             picker.browse(&ctx, path);
             wait_for_listing(&mut picker);
             let (label, expected) = match purpose {
-                Pick::Library => ("Add this folder", &shelf),
+                Pick::Library => {
+                    frame(&mut picker, &ctx, vec![]);
+                    let (_, output) = frame(&mut picker, &ctx, vec![]);
+                    label_position(&output, "No subfolders to browse. You can add this folder.");
+                    ("Add this folder", &shelf)
+                }
                 _ => ("Manga test \u{fffd}.cbz", &comic),
             };
             assert!(

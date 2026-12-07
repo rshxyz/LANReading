@@ -56,6 +56,8 @@ jobs:
           if [[ $GITHUB_REF_TYPE == tag ]]; then
             grep -Fx "version=${GITHUB_REF_NAME#v}" "$release/build-info.txt"
           fi
+          bundle=$(sed -n 's/^bundle=//p' "$release/build-info.txt")
+          test -f "$release/$bundle"
           compositor=$(mktemp -d)
           XDG_RUNTIME_DIR="$compositor" weston --backend=headless --renderer=pixman --socket=lanreading-ci --no-config --idle-time=0 \
             --log="$compositor/weston.log" &
@@ -67,7 +69,7 @@ jobs:
           done
           if [[ ! -S $compositor/lanreading-ci ]]; then cat "$compositor/weston.log"; exit 1; fi
           WAYLAND_DISPLAY="$compositor/lanreading-ci" scripts/check-flatpak \
-            "$release/org.local.LANReading.stable.flatpak" --wayland-smoke
+            "$release/$bundle" --wayland-smoke
 
       - name: Save the verified candidate
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
