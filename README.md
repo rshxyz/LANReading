@@ -9,6 +9,33 @@ Simple, minimal, auditable, private, and security-minded. Reading stays local, a
 - **Reader** fits large pages to the window and lets you zoom up to the source resolution, within graphics limits.
 - **Benchmark Reader** compares the source page with two downsamplers and shows their sizes and timings.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td>
+      <strong>Default view</strong><br>
+      <a href="assets/screenshots/default.png"><img src="assets/screenshots/default.png" width="360" alt="LANReading on first launch with an empty library"></a>
+    </td>
+    <td>
+      <strong>Library list</strong><br>
+      <a href="assets/screenshots/library-list.png"><img src="assets/screenshots/library-list.png" width="360" alt="Library list with comic names, file sizes, and modification dates"></a>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <strong>Library thumbnails</strong><br>
+      <a href="assets/screenshots/library-thumbnails.png"><img src="assets/screenshots/library-thumbnails.png" width="360" alt="Library thumbnail grid showing Frank Reade Library covers"></a>
+    </td>
+    <td>
+      <strong>Reader</strong><br>
+      <a href="assets/screenshots/reader.png"><img src="assets/screenshots/reader.png" width="360" alt="Reader displaying the cover of Frank Reade Library issue 1"></a>
+    </td>
+  </tr>
+</table>
+
+The sample covers are from *Frank Reade Library*, published by Frank Tousey from 1892 to 1898. [Digitized collection](https://digitalcommons.usf.edu/frank_reade/)
+
 ## Install the Flatpak
 
 Download the versioned x86-64 Flatpak. The bundle uses Freedesktop 26.08 and requires x86-64 Linux, Wayland, Vulkan, Landlock ABI 6 or newer, and seccomp. [GitHub Releases](https://github.com/rshxyz/LANReading/releases)
@@ -44,26 +71,6 @@ Click the app name to go back to Library. Drag the title bar or its text buttons
 | + / − / 0 | Zoom in, zoom out, or reset zoom |
 | H | Hide or show Reader and Benchmark bars |
 | F11 / Escape | Toggle fullscreen, reveal bars, or exit fullscreen |
-
-## Screenshots
-
-### Default view
-
-![LANReading on first launch with an empty library](assets/screenshots/default.png)
-
-### Library list
-
-![Library list with comic names, file sizes, and modification dates](assets/screenshots/library-list.png)
-
-### Library thumbnails
-
-![Library thumbnail grid showing Frank Reade Library covers](assets/screenshots/library-thumbnails.png)
-
-### Reader
-
-![Reader displaying the cover of Frank Reade Library issue 1](assets/screenshots/reader.png)
-
-The sample covers are from *Frank Reade Library*, published by Frank Tousey from 1892 to 1898. [Digitized collection](https://digitalcommons.usf.edu/frank_reade/)
 
 ## Settings
 
