@@ -4,8 +4,11 @@ use landlock::{
     Scope,
 };
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch, apply_filter};
-use std::os::fd::AsRawFd;
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, TargetArch, apply_filter,
+};
+use std::{collections::BTreeMap, os::fd::AsRawFd};
 
 pub(super) fn restrict() -> Result<()> {
     check_inherited_fds()?;
@@ -71,8 +74,6 @@ fn filter_syscalls() -> Result<()> {
         libc::SYS_fcntl,
         libc::SYS_close,
         libc::SYS_recvmsg,
-        libc::SYS_mmap,
-        libc::SYS_mprotect,
         libc::SYS_munmap,
         libc::SYS_mremap,
         libc::SYS_madvise,
@@ -90,9 +91,22 @@ fn filter_syscalls() -> Result<()> {
         libc::SYS_exit,
         libc::SYS_exit_group,
     ];
+    let mut rules: BTreeMap<_, _> = calls.into_iter().map(|call| (call, Vec::new())).collect();
+    // Both calls take the protection flags as their third argument.
+    let non_executable = SeccompCondition::new(
+        2,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(libc::PROT_EXEC as u64),
+        0,
+    )
+    .map_err(|_| Error::Sandbox)?;
+    let rule = SeccompRule::new(vec![non_executable]).map_err(|_| Error::Sandbox)?;
+    rules.insert(libc::SYS_mmap, vec![rule.clone()]);
+    rules.insert(libc::SYS_mprotect, vec![rule]);
+
     let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(|_| Error::Sandbox)?;
     let filter = SeccompFilter::new(
-        calls.into_iter().map(|call| (call, Vec::new())).collect(),
+        rules,
         SeccompAction::Errno(libc::EPERM as u32),
         SeccompAction::Allow,
         arch,

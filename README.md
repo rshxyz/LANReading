@@ -47,9 +47,11 @@ Download the versioned x86-64 Flatpak. The bundle uses Freedesktop 26.08 and req
 Use the filename of the version you downloaded.
 
 ```sh
-flatpak install --user --bundle --or-update ./LANReading-1.0.5-x86_64.flatpak
+flatpak install --user --bundle --or-update ./LANReading-1.0.6-x86_64.flatpak
 flatpak run org.local.LANReading//stable
 ```
+
+LANReading has read-only access to your configured Documents folder by default. To limit access to a comics folder, follow the Flatseal or terminal steps. [Share a folder with Flatpak](#share-a-folder-with-flatpak)
 
 ## Session controls and launch options
 
@@ -106,7 +108,13 @@ Settings are saved as you change them.
 
 ## Share a folder with Flatpak
 
-The Flatpak grants read-only access to your configured Documents directory. To share comics elsewhere, open **LANReading → Filesystem** in Flatseal and add each comic folder under **Other files** with `:ro` at the end, such as `/path/to/Comics:ro`. To limit access to just those folders, disable the `xdg-documents:ro` grant.
+In Flatseal, open **LANReading → Filesystem** and add each comic folder under **Other files** with `:ro` at the end, such as `/path/to/Comics:ro`. To limit access to just those folders, disable the `xdg-documents:ro` grant.
+
+From the terminal, replace the Documents grant with a read-only grant for your comics folder. Substitute your folder path for `$HOME/Comics`.
+
+```sh
+flatpak override --user --nofilesystem=xdg-documents --filesystem="$HOME/Comics:ro" org.local.LANReading
+```
 
 Restart LANReading. **Add library folder** starts at **Locations**, which lists the available read-only folders by their full paths. You can also enter a shared folder's full path.
 
@@ -163,15 +171,9 @@ omitted when empty.
 ## Security review
 
 - Flatpak grants Wayland, graphics devices, and read-only Documents access. LANReading requires read-only mounts for comics and libraries. The in-app picker uses existing grants, and saved library roots reopen without following symlinks.
-- The separate decoder accepts read-only regular files and requires Landlock ABI 6 and seccomp. The encoded page and its ZIP-compressed entry each have a 64 MiB limit. Image dimensions are limited to 32,768 pixels per side and 33,554,432 pixels total. The decoder limits memory use, and both processes disable core dumps.
+- The separate decoder accepts read-only regular files and requires Landlock ABI 6 and seccomp. Seccomp rejects `PROT_EXEC` in `mmap` and `mprotect` after decoder startup. The encoded page and its ZIP-compressed entry each have a 64 MiB limit. Image dimensions are limited to 32,768 pixels per side and 33,554,432 pixels total. The decoder limits memory use, and both processes disable core dumps.
 - Optional saves use private files and atomic writes. A settings lock and per-file revisions guard against stale writes from other windows. The decoder uses the allocator configured through `LD_PRELOAD` when present.
 - Archive pages decode in memory. The Flatpak has no network permission. The Linux AT-SPI screen-reader integration was removed.
-
-To replace the Documents grant with a specific comic folder, run the following.
-
-```sh
-flatpak override --user --nofilesystem=xdg-documents --filesystem="$HOME/Comics:ro" org.local.LANReading
-```
 
 To report a vulnerability, see the [Security policy](SECURITY.md).
 

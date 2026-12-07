@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.6
+
+- Explain how to grant read-only access to just your comics folder during Flatpak setup.
+- Block explicit requests for executable memory after the isolated decoder starts.
+
 ## 1.0.5
 
 - Update `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 before publishing the Flatpak.
