@@ -45,6 +45,26 @@ Click the app name to go back to Library. Drag the title bar or its text buttons
 | H | Hide or show Reader and Benchmark bars |
 | F11 / Escape | Toggle fullscreen, reveal bars, or exit fullscreen |
 
+## Screenshots
+
+### Default view
+
+![LANReading on first launch with an empty library](assets/screenshots/default.png)
+
+### Library list
+
+![Library list with comic names, file sizes, and modification dates](assets/screenshots/library-list.png)
+
+### Library thumbnails
+
+![Library thumbnail grid showing Frank Reade Library covers](assets/screenshots/library-thumbnails.png)
+
+### Reader
+
+![Reader displaying the cover of Frank Reade Library issue 1](assets/screenshots/reader.png)
+
+The sample covers are from *Frank Reade Library*, published by Frank Tousey from 1892 to 1898. [Digitized collection](https://digitalcommons.usf.edu/frank_reade/)
+
 ## Settings
 
 Settings are saved as you change them.
