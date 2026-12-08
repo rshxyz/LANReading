@@ -10,11 +10,11 @@ use seccompiler::{
 };
 use std::{collections::BTreeMap, os::fd::AsRawFd};
 
-pub(super) fn restrict() -> Result<()> {
+pub(super) fn restrict(data_limit: u64) -> Result<()> {
     check_inherited_fds()?;
     crate::process::disable_core_dumps()?;
     // hardened_malloc reserves a large virtual address range. Limit writable data instead.
-    limit(Resource::Data, 512 * 1024 * 1024)?;
+    limit(Resource::Data, data_limit)?;
     let status = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(ABI::V6))
@@ -131,7 +131,7 @@ mod tests {
         const CHILD: &str = "LANREADING_SANDBOX_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let path = std::env::current_exe().expect("worker test executable");
-            restrict().expect("enforce decoder sandbox");
+            restrict(super::super::WORKER_DATA_LIMIT).expect("enforce decoder sandbox");
             let mut magic = [0; 4];
             std::io::stdin()
                 .read_exact(&mut magic)

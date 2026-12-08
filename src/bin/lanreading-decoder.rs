@@ -2,7 +2,13 @@ fn main() -> std::process::ExitCode {
     if !close_inherited_fds() {
         return std::process::ExitCode::FAILURE;
     }
-    match lanreading::decoder::serve() {
+    let mut args = std::env::args_os().skip(1);
+    let large = match (args.next(), args.next()) {
+        (None, None) => false,
+        (Some(arg), None) if arg == "--large-image" => true,
+        _ => return std::process::ExitCode::FAILURE,
+    };
+    match lanreading::decoder::serve(large) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => std::process::ExitCode::FAILURE,
     }
@@ -30,7 +36,7 @@ mod tests {
         const CHILD: &str = "LANREADING_DECODER_MEMORY_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
             assert!(super::close_inherited_fds());
-            lanreading::decoder::serve().expect("enforce the decoder sandbox and read EOF");
+            lanreading::decoder::serve(false).expect("enforce the decoder sandbox and read EOF");
             assert_memory_protection_policy();
             // The sandbox remains active until this subprocess exits.
             std::process::exit(0);

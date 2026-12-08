@@ -2,7 +2,7 @@ use crate::{
     Error, Result,
     comic::{
         MAX_ARCHIVE_ENTRIES, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES, PageRaster, RasterTarget,
-        natural_cmp, scale_to_fit, visible_media,
+        STANDARD_IMAGE_PIXELS, natural_cmp, scale_to_fit, visible_media,
     },
     decoder::{DecoderLimit, MAX_COMPRESSED_PAGE_BYTES},
 };
@@ -15,10 +15,12 @@ use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{self, Cursor, Read},
+    io::{self, Cursor, Read, Seek},
 };
 
 const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
+const STANDARD_IMAGE_ALLOCATION: u64 = 256 * 1024 * 1024;
+const LARGE_IMAGE_ALLOCATION: u64 = 1024 * 1024 * 1024;
 
 pub(super) struct Archive {
     archive: ZipArchive<FileReader>,
@@ -136,7 +138,12 @@ impl Archive {
             .collect()
     }
 
-    pub(super) fn read_page(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
+    pub(super) fn read_page(
+        &self,
+        index: usize,
+        target: RasterTarget,
+        large: bool,
+    ) -> Result<PageRaster> {
         let page = self.pages.get(index).ok_or(Error::Empty)?;
         let member = page.member.as_ref().ok_or(Error::UnsupportedPage)?;
         let size = member.wayfinder.uncompressed_size_hint();
@@ -183,7 +190,7 @@ impl Archive {
             Error::Io(_) => Error::Archive,
             other => other,
         })?;
-        decode(bytes, target)
+        decode(bytes, target, large)
     }
 }
 
@@ -207,9 +214,11 @@ fn regular_size(file: &File) -> Result<u64> {
     u64::try_from(stat.st_size).map_err(|_| Error::UnsafePath)
 }
 
-pub(super) fn read_image(file: File, target: RasterTarget) -> Result<PageRaster> {
+pub(super) fn read_image(mut file: File, target: RasterTarget, large: bool) -> Result<PageRaster> {
     let size = regular_size(&file)?;
-    decode(read_page_bytes(file, size)?, target)
+    // The large worker can receive the descriptor after the first worker read it.
+    file.rewind()?;
+    decode(read_page_bytes(file, size)?, target, large)
 }
 
 fn check_page_bytes(bytes: u64) -> Result<()> {
@@ -253,11 +262,11 @@ fn png_dimension_limit(bytes: &[u8]) -> Option<DecoderLimit> {
     DecoderLimit::for_dimensions(width, height)
 }
 
-fn decode(bytes: Vec<u8>, target: RasterTarget) -> Result<PageRaster> {
+fn decode(bytes: Vec<u8>, target: RasterTarget, large: bool) -> Result<PageRaster> {
     let format = image_format(&bytes)?;
     let mut probe = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_alloc = Some(STANDARD_IMAGE_ALLOCATION);
     if format == ImageFormat::Png {
         // PNG applies side limits before reading the remaining metadata.
         limits.max_image_width = Some(MAX_IMAGE_SIDE);
@@ -281,16 +290,35 @@ fn decode(bytes: Vec<u8>, target: RasterTarget) -> Result<PageRaster> {
     if let Some(limit) = DecoderLimit::for_dimensions(width, height) {
         return Err(limit.into());
     }
+    let large_page = u64::from(width) * u64::from(height) > STANDARD_IMAGE_PIXELS;
+    if large_page && !large {
+        return Err(Error::LargeImage);
+    }
+    if large && !large_page {
+        return Err(Error::Worker);
+    }
+    if large {
+        limits.max_alloc = Some(LARGE_IMAGE_ALLOCATION);
+    }
     let original = [width, height];
     let bounds = target.bounds_for(original);
     let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
     limits.max_image_width = Some(MAX_IMAGE_SIDE);
     limits.max_image_height = Some(MAX_IMAGE_SIDE);
     reader.limits(limits);
-    let image = reader.decode().map_err(image_error)?;
+    let image = reader.decode().map_err(|error| match image_error(error) {
+        Error::DecoderLimit(DecoderLimit::ImageMemory) if large => {
+            DecoderLimit::LargeImageMemory.into()
+        }
+        error => error,
+    })?;
     drop(bytes);
-    let (pixels, downsampler) =
-        scale_to_fit(image.into_rgba8(), bounds, target.scaler_for(original));
+    let (pixels, downsampler) = scale_to_fit(
+        image.into_rgba8(),
+        bounds,
+        target.scaler_for(original),
+        large,
+    );
     Ok(PageRaster {
         pixels,
         original,

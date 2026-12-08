@@ -41,7 +41,7 @@ fn main() -> ExitCode {
             }
         };
         for index in 0..comic.page_count() {
-            if let Err(error) = comic.read_page(index) {
+            if let Err(error) = comic.read_page_fitted(index, [1; 2]) {
                 eprintln!("Page {} — {error}", comic.source_page(index) + 1);
                 return ExitCode::FAILURE;
             }

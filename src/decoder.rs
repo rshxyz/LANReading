@@ -1,8 +1,8 @@
 use crate::{
     Error, Result,
     comic::{
-        MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES, PageRaster, RasterTarget,
-        Scaler, fitted_dimensions,
+        MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES, MAX_RASTER_SIDE, PageRaster,
+        RasterTarget, STANDARD_IMAGE_PIXELS, Scaler, fitted_dimensions,
     },
 };
 use image::{
@@ -23,6 +23,7 @@ use std::{
     os::unix::net::UnixStream,
     path::Path,
     process::{Child, Command, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -35,9 +36,14 @@ const READ_PAGE: u8 = 2;
 const DECODE_IMAGE: u8 = 3;
 const READY: u8 = 0;
 const SANDBOX_REJECTED: u8 = 1;
+const LARGE_IMAGE_REQUIRED: u8 = 17;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+const LARGE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const MIB: u64 = 1024 * 1024;
 const MAX_COMPRESSED_PAGE_BYTES: u64 = 64 * MIB;
+const WORKER_DATA_LIMIT: u64 = 512 * MIB;
+const LARGE_WORKER_DATA_LIMIT: u64 = 2 * 1024 * MIB;
+static LARGE_DECODE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DecoderLimit {
@@ -60,6 +66,8 @@ pub enum DecoderLimit {
     ImageDimensionsUnknown,
     #[error("Decoding an image exceeds the 256 MiB allocation limit.")]
     ImageMemory,
+    #[error("Decoding this page exceeds the 1 GiB image-library allocation limit.")]
+    LargeImageMemory,
     #[error("The image page stream exceeds the {} MiB limit.", MAX_PAGE_BYTES / MIB)]
     PageStreamBytes,
 }
@@ -129,6 +137,7 @@ impl DecoderLimit {
             Self::ImageDimensionsUnknown => (13, None),
             Self::ImageMemory => (14, None),
             Self::PageStreamBytes => (15, None),
+            Self::LargeImageMemory => (18, None),
         }
     }
 
@@ -149,6 +158,7 @@ impl DecoderLimit {
             13 => Self::ImageDimensionsUnknown,
             14 => Self::ImageMemory,
             15 => Self::PageStreamBytes,
+            18 => Self::LargeImageMemory,
             _ => return Err(Error::DecoderReply),
         })
     }
@@ -159,10 +169,15 @@ pub(crate) struct Worker {
     socket: UnixStream,
     child: Option<Child>,
     timeout: Duration,
+    large: bool,
 }
 
 impl Worker {
     pub(crate) fn start(executable: &Path) -> Result<Self> {
+        Self::start_worker(executable, false)
+    }
+
+    fn start_worker(executable: &Path, large: bool) -> Result<Self> {
         let (socket, peer) = UnixStream::pair().map_err(|_| Error::DecoderLaunch)?;
         socket
             .set_write_timeout(Some(RESPONSE_TIMEOUT))
@@ -170,6 +185,9 @@ impl Worker {
         let stdin = OwnedFd::from(peer.try_clone().map_err(|_| Error::DecoderLaunch)?);
         let stdout = OwnedFd::from(peer);
         let mut command = Command::new(executable);
+        if large {
+            command.arg("--large-image");
+        }
         command
             .env_clear()
             .stdin(Stdio::from(stdin))
@@ -185,7 +203,12 @@ impl Worker {
         let mut worker = Self {
             socket,
             child: Some(child),
-            timeout: RESPONSE_TIMEOUT,
+            timeout: if large {
+                LARGE_RESPONSE_TIMEOUT
+            } else {
+                RESPONSE_TIMEOUT
+            },
+            large,
         };
         match worker.reply().byte() {
             Ok(READY) => Ok(worker),
@@ -194,11 +217,25 @@ impl Worker {
         }
     }
 
+    pub(crate) fn retry_large(
+        result: Result<PageRaster>,
+        executable: &Path,
+        read: impl FnOnce(&mut Self) -> Result<PageRaster>,
+    ) -> Result<PageRaster> {
+        if !matches!(result, Err(Error::LargeImage)) {
+            return result;
+        }
+        // Keep the higher memory budget in a separate worker for one page.
+        let _permit = LARGE_DECODE.lock().map_err(|_| Error::Worker)?;
+        let mut worker = Self::start_worker(executable, true)?;
+        read(&mut worker)
+    }
+
     pub(crate) fn open_archive(&mut self, file: &File) -> Result<Vec<bool>> {
         self.exchange(|worker| {
             worker.send_file(OPEN_ARCHIVE, file)?;
             let mut reply = worker.reply();
-            reply.status()?;
+            reply.status(false)?;
             let pages = reply.number()? as usize;
             if !(1..=MAX_PAGES).contains(&pages) {
                 return Err(Error::DecoderReply);
@@ -281,10 +318,17 @@ impl Worker {
         if let RasterTarget::Viewport { scaler, .. } = target {
             self.send(&[scaler as u8])?;
         }
+        let large = self.large;
         let mut reply = self.reply();
-        reply.status()?;
+        reply.status(!large)?;
         let original = [reply.number()?, reply.number()?];
-        pixel_bytes(original[0], original[1]).ok_or(Error::DecoderReply)?;
+        let area = u64::from(original[0]) * u64::from(original[1]);
+        if original.contains(&0)
+            || DecoderLimit::for_dimensions(original[0], original[1]).is_some()
+            || (area > STANDARD_IMAGE_PIXELS) != large
+        {
+            return Err(Error::DecoderReply);
+        }
         let bounds = target.bounds_for(original);
         let width = reply.number()?;
         let height = reply.number()?;
@@ -360,7 +404,7 @@ impl Reply<'_> {
         Ok(byte[0])
     }
 
-    fn status(&mut self) -> Result<()> {
+    fn status(&mut self, allow_large_retry: bool) -> Result<()> {
         match self.byte()? {
             0 => Ok(()),
             1 => Err(Error::Archive),
@@ -368,6 +412,7 @@ impl Reply<'_> {
             3 => Err(Error::Image),
             5 => Err(Error::UnsafePath),
             16 => Err(Error::UnsupportedPage),
+            LARGE_IMAGE_REQUIRED if allow_large_retry => Err(Error::LargeImage),
             status => Err(DecoderLimit::read(status, self)?.into()),
         }
     }
@@ -392,11 +437,8 @@ impl Reply<'_> {
 }
 
 fn pixel_bytes(width: u32, height: u32) -> Option<usize> {
-    let pixels = u64::from(width) * u64::from(height);
-    (width <= MAX_IMAGE_SIDE
-        && height <= MAX_IMAGE_SIDE
-        && (1..=MAX_IMAGE_PIXELS).contains(&pixels))
-    .then(|| (pixels * 4) as usize)
+    let valid_side = |side| (1..=MAX_RASTER_SIDE).contains(&side);
+    (valid_side(width) && valid_side(height)).then(|| width as usize * height as usize * 4)
 }
 
 fn write_response<T>(
@@ -423,6 +465,7 @@ fn write_response<T>(
                 Error::Image => 3,
                 Error::UnsafePath => 5,
                 Error::UnsupportedPage => 16,
+                Error::LargeImage => LARGE_IMAGE_REQUIRED,
                 _ => 6,
             };
             output.write_all(&[status])?;
@@ -453,7 +496,7 @@ fn read_target(input: &mut impl Read) -> Result<RasterTarget> {
     let bounds = [width, height];
     let target = match tall_limit {
         0 => RasterTarget::Fit(bounds),
-        max_side @ 1..=MAX_IMAGE_SIDE => {
+        max_side @ 1..=MAX_RASTER_SIDE => {
             let mut code = [0];
             input.read_exact(&mut code)?;
             let scaler = Scaler::from_code(code[0]).ok_or(Error::Worker)?;
@@ -504,10 +547,15 @@ fn read_request(input: impl AsFd) -> Result<Option<(u8, Option<File>)>> {
 }
 
 /// Worker entry point. No comic data is received before the sandbox is enforced.
-pub fn serve() -> Result<()> {
+pub fn serve(large: bool) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    if let Err(error) = sandbox::restrict() {
+    let data_limit = if large {
+        LARGE_WORKER_DATA_LIMIT
+    } else {
+        WORKER_DATA_LIMIT
+    };
+    if let Err(error) = sandbox::restrict(data_limit) {
         // Report only the phase. The parent has not sent any comic data.
         let _ = output
             .write_all(&[SANDBOX_REJECTED])
@@ -534,16 +582,23 @@ pub fn serve() -> Result<()> {
                 let mut index = [0; 4];
                 input.read_exact(&mut index)?;
                 let target = read_target(&mut input)?;
-                let result = archive
-                    .as_ref()
-                    .ok_or(Error::Worker)?
-                    .read_page(u32::from_le_bytes(index) as usize, target);
+                let result = archive.as_ref().ok_or(Error::Worker)?.read_page(
+                    u32::from_le_bytes(index) as usize,
+                    target,
+                    large,
+                );
                 write_response(&mut output, result, write_image)?;
+                if large {
+                    break;
+                }
             }
             (DECODE_IMAGE, Some(file)) if archive.is_none() => {
                 let target = read_target(&mut input)?;
-                let result = archive::read_image(file, target);
+                let result = archive::read_image(file, target, large);
                 write_response(&mut output, result, write_image)?;
+                if large {
+                    break;
+                }
             }
             _ => return Err(Error::Worker),
         }

@@ -43,6 +43,8 @@ pub enum Error {
     Sandbox,
     #[error("The isolated comic decoder stopped responding or sent an invalid reply.")]
     DecoderReply,
+    #[error("This page requires the large-image decoder.")]
+    LargeImage,
     #[error("This comic changed while it was open.")]
     SourceChanged,
     #[error("Saved app data could not be read. It has been left untouched.")]

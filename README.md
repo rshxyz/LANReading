@@ -45,7 +45,7 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 Download the x86-64 Flatpak and run the commands with your downloaded filename. LANReading uses Freedesktop 26.08 and requires Wayland, Vulkan, Landlock ABI 6 or newer, and seccomp. [GitHub Releases](https://github.com/rshxyz/LANReading/releases)
 
 ```sh
-flatpak install --user --bundle --or-update ./LANReading-1.0.7-x86_64.flatpak
+flatpak install --user --bundle --or-update ./LANReading-1.0.8-x86_64.flatpak
 flatpak run org.local.LANReading//stable
 ```
 
@@ -88,7 +88,8 @@ Saved library folders are scanned at startup. **Refresh** scans the folder selec
 | Home / End | First or last page or spread |
 | + / − / 0 | Zoom in, zoom out, or reset zoom |
 | H | Hide or show Reader and Benchmark bars |
-| F11 / Escape | Toggle fullscreen, reveal bars, or exit fullscreen |
+| F11 | Toggle fullscreen |
+| Escape | Reveal hidden bars, exit fullscreen, or return from Reader to Library |
 
 ## Settings
 
@@ -101,7 +102,7 @@ Settings are saved as you change them.
 | Save reading positions to disk | Off | Resumes reading across launches. |
 | Show full file path in Reader | Off | Shows the full path in the filename bar. Comic errors always show the affected path in the reader. |
 | Load pages at source file resolution | Off | Keeps source dimensions up to the graphics limit. |
-| Skip unsupported media | Off | Jumps over unsupported image and video files when opening a comic. Page numbers keep their original positions. Leave it off to see a placeholder for each unsupported page. |
+| Skip unsupported media | Off | Skips unsupported images and videos while keeping the original page numbers. With skipping off, unsupported pages show an orange warning. Changing this setting restarts the open mixed-media comic at its first supported page on its next open. |
 | Hide navigation bar in Reader | Off | Hides the navigation bar in Reader. |
 | Hide Reader controls | Off | Hides the controls above the page. |
 | Hide filename bar | Off | Hides the filename and page details. |
@@ -169,7 +170,8 @@ omitted when empty.
 ## Security review
 
 - Flatpak grants Wayland, graphics devices, and read-only Documents access. LANReading requires read-only mounts for comics and libraries. The in-app picker uses existing grants, and saved library roots reopen without following symlinks.
-- The separate decoder accepts read-only regular files and requires Landlock ABI 6 and seccomp. Seccomp rejects `PROT_EXEC` in `mmap` and `mprotect` after decoder startup. The encoded page and its ZIP-compressed entry each have a 64 MiB limit. Image dimensions are limited to 32,768 pixels per side and 33,554,432 pixels total. The decoder limits memory use, and both processes disable core dumps.
+- Decoder workers accept read-only regular files and require Landlock ABI 6 and seccomp. Seccomp rejects `PROT_EXEC` in `mmap` and `mprotect` after decoder startup. The encoded page and its ZIP-compressed entry each have a 64 MiB limit. Images can be up to 32,768 pixels per side and 121,500,000 pixels total, including 9,000 × 13,500 px in either orientation. The renderer receives images up to 8,192 pixels per side, within the graphics limit. Both the app and workers disable core dumps.
+- The regular worker uses a 512 MiB Linux data limit and a 256 MiB best-effort image-library budget. Pages above 33,554,432 pixels use a temporary worker with a 2 GiB Linux data limit and a 1 GiB best-effort image-library budget. Each app instance dispatches one large page at a time. This worker downsamples large pages row by row when needed.
 - Optional saves use private files and atomic writes. A settings lock and per-file revisions guard against stale writes from other windows. The decoder uses the allocator configured through `LD_PRELOAD` when present.
 - Archive pages decode in memory. The Flatpak has no network permission. The Linux AT-SPI screen-reader integration was removed.
 

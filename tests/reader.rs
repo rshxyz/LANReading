@@ -584,8 +584,8 @@ fn reports_image_dimensions_and_page_size_limits() {
             "Image (1 × 32,769 px) exceeds the 32,768 px limit per side.",
         ),
         (
-            (8192, 4097),
-            "Image (8,192 × 4,097 px) contains 33,562,624 pixels > 33,554,432 pixel limit.",
+            (9_001, 13_500),
+            "Image (9,001 × 13,500 px) contains 121,513,500 pixels > 121,500,000 pixel limit.",
         ),
     ] {
         let mut header = png(1, 1, [255, 0, 0, 255]);
@@ -618,6 +618,57 @@ fn reports_image_dimensions_and_page_size_limits() {
         Error::DecoderLimit(DecoderLimit::PageBytes { bytes: actual }) if actual == bytes
     ));
     assert!(error.to_string().contains("90 MiB > 64 MiB limit"));
+}
+
+#[test]
+fn large_images_return_a_bounded_raster_and_leave_the_next_page_readable() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let folder = root.path().join("images");
+    fs::create_dir(&folder).expect("create image folder");
+    let width = 8192u32;
+    let height = 4097u32;
+    let mut compressed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let row = [0; 1025]; // Filter byte plus 8192 one-bit grayscale samples.
+    for _ in 0..height {
+        compressed.write_all(&row).expect("encode PNG row");
+    }
+    let mut large = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |tag: &[u8; 4], data: &[u8]| {
+        let mut crc = flate2::Crc::new();
+        crc.update(tag);
+        crc.update(data);
+        large.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        large.extend_from_slice(tag);
+        large.extend_from_slice(data);
+        large.extend_from_slice(&crc.sum().to_be_bytes());
+    };
+    let mut header = [0; 13];
+    header[..4].copy_from_slice(&width.to_be_bytes());
+    header[4..8].copy_from_slice(&height.to_be_bytes());
+    header[8] = 1;
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &compressed.finish().expect("finish PNG data"));
+    chunk(b"IEND", &[]);
+    let next = png(3, 4, [64, 32, 16, 255]);
+    fs::write(folder.join("01.png"), &large).expect("write large page");
+    fs::write(folder.join("02.png"), &next).expect("write next page");
+    let path = root.path().join("large.cbz");
+    archive(&path, &[("01.png", &large), ("02.png", &next)]);
+
+    for source in [&folder, &path] {
+        let comic = open(source).expect("open comic");
+        let page = comic
+            .read_page_fitted(0, [256; 2])
+            .expect("decode large page");
+        assert_eq!(page.original, [width, height]);
+        assert_eq!(page.pixels.dimensions(), (256, 128));
+        assert_eq!(page.downsampler, Some(Scaler::Triangle));
+        assert_eq!(page.pixels.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(
+            comic.read_page(1).expect("decode next page").dimensions(),
+            (3, 4)
+        );
+    }
 }
 
 #[test]

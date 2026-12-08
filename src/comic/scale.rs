@@ -36,7 +36,23 @@ impl Scaler {
         Self::ALL.get(usize::from(code)).copied()
     }
 
-    pub(super) fn resize(self, image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+    pub(super) fn resize(
+        self,
+        image: &RgbaImage,
+        width: u32,
+        height: u32,
+        large: bool,
+    ) -> RgbaImage {
+        if large {
+            let (support, kernel): (f32, fn(f32) -> f32) = match self {
+                Self::Triangle => (1.0, triangle),
+                Self::Hermite => (1.0, hermite),
+                Self::Mitchell => (2.0, mitchell),
+                Self::CatmullRom => (2.0, catmull_rom),
+                Self::Lanczos3 => (3.0, lanczos3),
+            };
+            return resize_cubic(image, width, height, support, kernel);
+        }
         use imageops::FilterType;
         let filter = match self {
             Self::Triangle => FilterType::Triangle,
@@ -46,6 +62,32 @@ impl Scaler {
             Self::Mitchell => return resize_cubic(image, width, height, 2.0, mitchell),
         };
         imageops::resize(image, width, height, filter)
+    }
+}
+
+fn triangle(x: f32) -> f32 {
+    (1.0 - x).max(0.0)
+}
+
+fn catmull_rom(x: f32) -> f32 {
+    if x < 1.0 {
+        ((1.5 * x - 2.5) * x) * x + 1.0
+    } else if x < 2.0 {
+        ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+    } else {
+        0.0
+    }
+}
+
+fn lanczos3(x: f32) -> f32 {
+    fn sinc(x: f32) -> f32 {
+        let x = x * std::f32::consts::PI;
+        if x == 0.0 { 1.0 } else { x.sin() / x }
+    }
+    if x < 3.0 {
+        sinc(x) * sinc(x / 3.0)
+    } else {
+        0.0
     }
 }
 
@@ -149,11 +191,20 @@ mod tests {
 
     #[test]
     fn cubic_filters_preserve_a_flat_color_and_alpha_at_the_edges() {
+        assert_flat_color(&[Scaler::Hermite, Scaler::Mitchell], false);
+    }
+
+    #[test]
+    fn large_page_filters_preserve_a_flat_color_and_alpha_at_the_edges() {
+        assert_flat_color(&Scaler::ALL, true);
+    }
+
+    fn assert_flat_color(scalers: &[Scaler], large: bool) {
         let color = Rgba([213, 56, 139, 111]);
         let image = RgbaImage::from_pixel(37, 103, color);
-        for scaler in [Scaler::Hermite, Scaler::Mitchell] {
+        for scaler in scalers {
             for (width, height) in [(37, 17), (9, 103), (1, 1)] {
-                let resized = scaler.resize(&image, width, height);
+                let resized = scaler.resize(&image, width, height, large);
                 assert_eq!(resized, RgbaImage::from_pixel(width, height, color));
             }
         }

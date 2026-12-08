@@ -19,7 +19,9 @@ use eframe::egui::{
 };
 use lanreading::{
     APP_NAME, Error, Result,
-    comic::{Comic, MAX_IMAGE_SIDE, PageRaster, RasterTarget, Scaler, fitted_dimensions},
+    comic::{
+        Comic, MAX_IMAGE_SIDE, MAX_RASTER_SIDE, PageRaster, RasterTarget, Scaler, fitted_dimensions,
+    },
     decoder::DecoderLimit,
     library::{self, Entry, Folder, Scan, ScanScope, Sort},
     reading::Position,
@@ -283,7 +285,9 @@ impl ReaderViewport {
         Self {
             size: size.max(Vec2::splat(1.0)),
             pixel_ratio: ctx.pixels_per_point(),
-            max_side: ctx.input(|input| input.max_texture_side).clamp(1, 8192) as u32,
+            max_side: ctx
+                .input(|input| input.max_texture_side)
+                .clamp(1, MAX_RASTER_SIDE as usize) as u32,
             mode,
         }
     }
@@ -346,8 +350,8 @@ impl PagePlan {
 impl Default for PagePlan {
     fn default() -> Self {
         Self {
-            bounds: [8192; 2],
-            max_side: 8192,
+            bounds: [MAX_RASTER_SIDE; 2],
+            max_side: MAX_RASTER_SIDE,
             scaler: Scaler::default(),
             spread: None,
         }
@@ -1537,6 +1541,7 @@ impl ReaderApp {
             let page = self.reopen_page.or_else(|| {
                 self.comic
                     .as_ref()
+                    .filter(|comic| !comic.changes_page_list(self.skip_unsupported_media))
                     .map(|comic| comic.source_page(self.position.page))
             });
             self.open(ctx, source);
@@ -1617,9 +1622,19 @@ impl ReaderApp {
         }
     }
 
+    fn progress_page(&self, comic: &Comic) -> usize {
+        if comic.changes_page_list(self.skip_unsupported_media) {
+            // The next open restarts the comic. Page turns in the old layout
+            // must preserve that starting position.
+            0
+        } else {
+            comic.saved_page(self.position.page)
+        }
+    }
+
     fn record_progress(&mut self) {
         if let Some(comic) = &self.comic {
-            let page = comic.saved_page(self.position.page);
+            let page = self.progress_page(comic);
             self.session_positions.insert(comic.path.clone(), page);
             if self.progress.is_some() {
                 self.pending_progress.insert(comic.path.clone(), page);
@@ -1646,6 +1661,24 @@ impl ReaderApp {
             .copied()
     }
 
+    fn saved_page_shortcut(&self) -> Option<(usize, usize)> {
+        let comic = self.comic.as_ref()?;
+        if comic.changes_page_list(self.skip_unsupported_media)
+            || self.pending_progress.contains_key(&comic.path)
+        {
+            return None;
+        }
+        let saved = self.last_page(&comic.path)?;
+        // A placeholder saves the next readable page, or the last readable page.
+        if saved == comic.saved_page(self.position.page) {
+            return None;
+        }
+        let mut target = self.position;
+        target.set(comic.index_for_saved_page(saved), comic.page_count());
+        (target.page != self.position.page)
+            .then(|| (target.page, comic.source_page(target.page) + 1))
+    }
+
     fn toggle_progress(&mut self, enable: bool) -> Result<()> {
         let kind = SavedData::Progress;
         let path = self.data_path(kind.filename())?;
@@ -1657,7 +1690,7 @@ impl ReaderApp {
             if let Some(comic) = &self.comic {
                 progress
                     .pages
-                    .insert(comic.path.clone(), comic.saved_page(self.position.page));
+                    .insert(comic.path.clone(), self.progress_page(comic));
             }
             Some(progress)
         } else {
@@ -1670,8 +1703,8 @@ impl ReaderApp {
         locked.save(&settings)?;
         self.progress = None;
         if let Some(comic) = &self.comic {
-            self.session_positions
-                .insert(comic.path.clone(), comic.saved_page(self.position.page));
+            let page = self.progress_page(comic);
+            self.session_positions.insert(comic.path.clone(), page);
         }
         self.pending_progress.clear();
         self.progress_due = None;
@@ -2146,6 +2179,22 @@ impl ReaderApp {
         Ok(())
     }
 
+    fn set_skip_unsupported_media(&mut self, skip: bool) -> Result<()> {
+        self.edit_settings(|settings| {
+            settings.reader.skip_unsupported_media = skip;
+            Ok(())
+        })?;
+        let previous = std::mem::replace(&mut self.skip_unsupported_media, skip);
+        if previous != skip
+            && self.comic.as_ref().is_some_and(|comic| {
+                comic.changes_page_list(previous) || comic.changes_page_list(skip)
+            })
+        {
+            self.record_progress();
+        }
+        Ok(())
+    }
+
     fn page_plan(&self, ctx: &egui::Context, viewport: Vec2, count: usize) -> PagePlan {
         let mode = self.cache_mode();
         let viewport = ReaderViewport::new(ctx, viewport, mode);
@@ -2344,13 +2393,36 @@ impl ReaderApp {
             self.set_all_bars_hidden(!hidden);
             return;
         }
-        if hidden && ctx.input(|input| input.key_pressed(Key::Escape)) {
+        let escape = ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if hidden && escape {
             self.set_all_bars_hidden(false);
             return;
         }
         if self.benchmark.is_comparing() {
             if self.benchmark.shortcuts(ctx) {
                 self.browse_benchmark(ctx);
+            }
+            return;
+        }
+        let previous_layout = self.reader_layout();
+        if escape {
+            if self.fullscreen {
+                self.fullscreen(ctx);
+                self.save_layout_changes(previous_layout);
+            } else {
+                self.set_library_view(ctx, true);
             }
             return;
         }
@@ -2384,23 +2456,20 @@ impl ReaderApp {
             self.open_adjacent_comic(ctx, next);
             return;
         }
-        let previous_layout = self.reader_layout();
-        let (left, right, previous, next, first, last, full, escape, plus, minus, reset) = ctx
-            .input(|i| {
-                (
-                    i.key_pressed(Key::ArrowLeft),
-                    i.key_pressed(Key::ArrowRight),
-                    i.key_pressed(Key::PageUp),
-                    i.key_pressed(Key::PageDown) || i.key_pressed(Key::Space),
-                    i.key_pressed(Key::Home),
-                    i.key_pressed(Key::End),
-                    i.key_pressed(Key::F11),
-                    i.key_pressed(Key::Escape),
-                    i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
-                    i.key_pressed(Key::Minus),
-                    i.key_pressed(Key::Num0),
-                )
-            });
+        let (left, right, previous, next, first, last, full, plus, minus, reset) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::PageUp),
+                i.key_pressed(Key::PageDown) || i.key_pressed(Key::Space),
+                i.key_pressed(Key::Home),
+                i.key_pressed(Key::End),
+                i.key_pressed(Key::F11),
+                i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
+                i.key_pressed(Key::Minus),
+                i.key_pressed(Key::Num0),
+            )
+        });
         if next || if self.manga { left } else { right } {
             self.step(true);
         } else if previous || if self.manga { right } else { left } {
@@ -2412,7 +2481,7 @@ impl ReaderApp {
         if last {
             self.set_page(usize::MAX);
         }
-        if full || (escape && self.fullscreen) {
+        if full {
             self.fullscreen(ctx);
         }
         if plus {
@@ -3091,24 +3160,12 @@ impl ReaderApp {
                 scaler_combo(ui, "page-scaler", "Downsampler: ", &mut self.scaler);
             });
         }
-        let saved_page = self
-            .comic
-            .as_ref()
-            .filter(|comic| !self.pending_progress.contains_key(&comic.path))
-            .and_then(|comic| self.last_page(&comic.path))
-            .map(|page| page.min(count.saturating_sub(1)));
-        if let Some(page) = saved_page.filter(|&page| page != self.position.page)
-            && ui
-                .button(format!("Go to saved page {}", page + 1))
-                .clicked()
+        if let Some((_, number)) = self.saved_page_shortcut()
+            && ui.button(format!("Go to saved page {number}")).clicked()
         {
             self.reload_saved_progress();
-            if let Some(page) = self
-                .comic
-                .as_ref()
-                .and_then(|comic| self.last_page(&comic.path))
-            {
-                self.set_page(page.min(count.saturating_sub(1)));
+            if let Some((page, _)) = self.saved_page_shortcut() {
+                self.set_page(page);
             }
         }
         self.save_layout_changes(previous_layout);
@@ -3377,16 +3434,11 @@ impl ReaderApp {
             let mut skip_media = self.skip_unsupported_media;
             if ui
                 .checkbox(&mut skip_media, "Skip unsupported media")
-                .on_hover_text("Skip unsupported image and video files the next time you open a comic. Page numbers keep their original positions.")
+                .on_hover_text("Changing this restarts the open mixed-media comic at its first supported page the next time you open it.")
                 .changed()
+                && let Err(error) = self.set_skip_unsupported_media(skip_media)
             {
-                match self.edit_settings(|settings| {
-                    settings.reader.skip_unsupported_media = skip_media;
-                    Ok(())
-                }) {
-                    Ok(()) => self.skip_unsupported_media = skip_media,
-                    Err(error) => self.report(error),
-                }
+                self.report(error);
             }
             let mut bars = self.hidden_bars;
             for bar in TopBar::ALL {
@@ -3592,25 +3644,33 @@ fn comic_error_label(
         None => format!("{error}\n{}", path.display()),
     };
     let visuals = ui.visuals();
-    let color = if page.is_some()
-        && matches!(
-            error,
+    let color = match (page, error) {
+        (Some(_), Error::UnsupportedPage) => {
+            if visuals.dark_mode {
+                egui::Color32::from_rgb(255, 160, 64)
+            } else {
+                egui::Color32::from_rgb(156, 65, 0)
+            }
+        }
+        (
+            Some(_),
             Error::DecoderLimit(
                 DecoderLimit::PageBytes { .. }
-                    | DecoderLimit::CompressedPageBytes { .. }
-                    | DecoderLimit::ImageDimensions { .. }
-                    | DecoderLimit::ImageDimensionsUnknown
-                    | DecoderLimit::ImageMemory
-                    | DecoderLimit::PageStreamBytes
-            )
-        ) {
-        if visuals.dark_mode {
-            egui::Color32::from_rgb(255, 216, 64)
-        } else {
-            egui::Color32::from_rgb(128, 95, 0)
+                | DecoderLimit::CompressedPageBytes { .. }
+                | DecoderLimit::ImageDimensions { .. }
+                | DecoderLimit::ImageDimensionsUnknown
+                | DecoderLimit::ImageMemory
+                | DecoderLimit::LargeImageMemory
+                | DecoderLimit::PageStreamBytes,
+            ),
+        ) => {
+            if visuals.dark_mode {
+                egui::Color32::from_rgb(255, 216, 64)
+            } else {
+                egui::Color32::from_rgb(128, 95, 0)
+            }
         }
-    } else {
-        visuals.error_fg_color
+        _ => visuals.error_fg_color,
     };
     egui::Label::new(RichText::new(message).color(color)).wrap()
 }
@@ -3934,6 +3994,51 @@ mod tests {
         assert!(positions[&3][1].x < positions[&4][1].x);
         assert!(positions[&3][2].x < positions[&4][2].x);
         assert!(positions[&4][2].x < positions[&5][2].x);
+    }
+
+    #[test]
+    fn escape_returns_to_library_after_revealing_bars_and_exiting_fullscreen() {
+        let root = tempfile::tempdir().expect("temporary comic and settings");
+        for name in ["1.png", "2.png"] {
+            std::fs::write(root.path().join(name), []).expect("indexable page name");
+        }
+        let ctx = egui::Context::default();
+        let mut app =
+            ReaderApp::with_storage(&ctx, None, None, Some(root.path().join("settings.json")));
+        app.set_library_view(&ctx, false);
+        app.show_comic(Comic::open(root.path()).expect("open comic"));
+        app.set_page(1);
+        app.hidden_bars = HiddenBars::ALL;
+        app.fullscreen = true;
+        let escape = |app: &mut ReaderApp| {
+            let events = [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.shortcuts(ui.ctx()),
+            );
+            output.textures_delta.clear();
+        };
+        escape(&mut app);
+        assert_eq!(app.hidden_bars, HiddenBars::default());
+        assert!(app.fullscreen && !app.library_active());
+        escape(&mut app);
+        assert!(!app.fullscreen && !app.library_active());
+        escape(&mut app);
+        assert!(app.library_active());
+        assert_eq!(app.position.page, 1);
+        assert!(app.comic.is_some());
     }
 
     #[test]
@@ -5025,8 +5130,8 @@ mod tests {
         app.set_library_view(&ctx, false);
         app.show_comic(Comic::open(folder.path()).expect("open test comic"));
         let error = Error::from(lanreading::decoder::DecoderLimit::ImageDimensions {
-            width: 8192,
-            height: 4097,
+            width: 9_001,
+            height: 13_500,
         });
         app.textures.insert(0, Rendered::Error(error));
         let mut output = ctx.run_ui(
@@ -5046,7 +5151,7 @@ mod tests {
         let filename = text_shape(&output, &name);
         let error = text_shape(&output, "Page 1 — A safety limit");
         assert!(error.galley.job.text.contains(
-            "Image (8,192 × 4,097 px) contains 33,562,624 pixels > 33,554,432 pixel limit."
+            "Image (9,001 × 13,500 px) contains 121,513,500 pixels > 121,500,000 pixel limit."
         ));
         assert!(
             error
@@ -5073,35 +5178,146 @@ mod tests {
         let ctx = egui::Context::default();
         let new_app = || ReaderApp::with_storage(&ctx, None, None, Some(settings_path.clone()));
         let open = || Comic::open(root.path()).expect("open mixed-media folder");
+        let toolbar = |app: &mut ReaderApp, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 500.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.reader_controls(ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let assert_no_saved_shortcut = |output: &egui::FullOutput| {
+            assert!(!output.shapes.iter().any(|entry| {
+                matches!(&entry.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("Go to saved page"))
+            }));
+        };
         let mut app = new_app();
         app.show_comic(open());
         app.step(true);
         assert_eq!(app.jump, 2, "the default shows the unsupported page");
-        app.edit_settings(|settings| {
-            settings.reader.skip_unsupported_media = true;
-            Ok(())
-        })
-        .expect("save media preference");
+        assert_no_saved_shortcut(&toolbar(&mut app, Vec::new()));
+        app.step(true);
+        assert_eq!(app.jump, 3);
+        assert_no_saved_shortcut(&toolbar(&mut app, Vec::new()));
+
+        app.reopen_page = Some(0);
+        app.show_comic(open());
+        let output = toolbar(&mut app, Vec::new());
+        let button = text_shape(&output, "Go to saved page 3")
+            .visual_bounding_rect()
+            .center();
+        let mut click = vec![egui::Event::PointerMoved(button)];
+        click.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        let _ = toolbar(&mut app, click);
+        assert_eq!(app.jump, 3);
+        assert_no_saved_shortcut(&toolbar(&mut app, Vec::new()));
+
+        app.set_skip_unsupported_media(true)
+            .expect("save media preference");
 
         let mut restarted = new_app();
         restarted.show_comic(open());
-        let toolbar = |app: &mut ReaderApp| {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                app.reader_controls(ui);
-            });
-            output.textures_delta.clear();
+        let anchors = |output: &egui::FullOutput| {
+            assert_no_saved_shortcut(output);
             [
-                text_shape(&output, "of 4").visual_bounding_rect().min,
-                text_shape(&output, "Fit page").visual_bounding_rect().min,
+                text_shape(output, "of 4").visual_bounding_rect().min,
+                text_shape(output, "Fit page").visual_bounding_rect().min,
             ]
         };
         assert_eq!(restarted.jump, 1);
-        let initial = toolbar(&mut restarted);
+        let initial = anchors(&toolbar(&mut restarted, Vec::new()));
         restarted.step(true);
         assert_eq!(restarted.jump, 3);
-        assert_eq!(toolbar(&mut restarted), initial);
+        assert_eq!(anchors(&toolbar(&mut restarted, Vec::new())), initial);
         restarted.step(false);
         assert_eq!(restarted.jump, 1);
+    }
+
+    #[test]
+    fn changing_media_filter_restarts_the_open_comic_on_its_next_open() {
+        for remember in [false, true] {
+            let root = tempfile::tempdir().expect("temporary profile and comic");
+            let pages = root.path().join("images");
+            std::fs::create_dir(&pages).expect("create image folder");
+            for name in ["01.png", "02.png", "10.png"] {
+                std::fs::write(pages.join(name), []).expect("indexable image");
+            }
+            for page in 3..=9 {
+                std::fs::write(pages.join(format!("{page:02}.gif")), [])
+                    .expect("indexable unsupported page");
+            }
+            let ctx = egui::Context::default();
+            let new_app = || {
+                ReaderApp::with_storage(
+                    &ctx,
+                    None,
+                    Some(root.path().join("data")),
+                    Some(root.path().join("settings.json")),
+                )
+            };
+            let open = || Comic::open(&pages).expect("open mixed-media folder");
+            let mut app = new_app();
+            if remember {
+                app.toggle_progress(true).expect("enable disk saving");
+            }
+            app.show_comic(open());
+            app.set_page(6);
+            assert_eq!(app.jump, 7);
+            assert_eq!(app.last_page(&pages), Some(2), "page 10 is next supported");
+            app.flush_progress().expect("save existing position");
+
+            app.set_skip_unsupported_media(true)
+                .expect("enable skipping");
+            assert_eq!(app.jump, 7, "the open view keeps its old page list");
+            assert!(app.saved_page_shortcut().is_none());
+            app.step(true);
+            assert_eq!(app.last_page(&pages), Some(0));
+            app.flush_progress()
+                .expect("save the new starting position");
+            if remember {
+                app = new_app();
+            }
+            app.show_comic(open());
+            assert_eq!(app.jump, 1);
+            app.set_page(2);
+            assert_eq!(app.jump, 10);
+            app.show_comic(open());
+            assert_eq!(app.jump, 10, "resume works after restarting the comic");
+        }
+    }
+
+    #[test]
+    fn unsupported_page_placeholder_uses_orange_in_both_themes() {
+        for (theme, orange) in [
+            (egui::Theme::Dark, egui::Color32::from_rgb(255, 160, 64)),
+            (egui::Theme::Light, egui::Color32::from_rgb(156, 65, 0)),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(theme);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.add(comic_error_label(
+                    ui,
+                    Path::new("/example/mixed.zip"),
+                    Some(1),
+                    &Error::UnsupportedPage,
+                ));
+            });
+            output.textures_delta.clear();
+            let warning = text_shape(&output, "Page 2 — This page uses an unsupported");
+            assert_eq!(warning.galley.job.sections[0].format.color, orange);
+        }
     }
 
     #[test]

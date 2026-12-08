@@ -17,8 +17,10 @@ use std::{
 };
 
 pub const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+pub(crate) const STANDARD_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+pub const MAX_IMAGE_PIXELS: u64 = 9_000 * 13_500;
 pub const MAX_IMAGE_SIDE: u32 = 32_768;
+pub const MAX_RASTER_SIDE: u32 = 8192;
 pub const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 pub const MAX_PAGES: usize = 10_000;
 
@@ -43,7 +45,7 @@ pub enum RasterTarget {
 
 impl RasterTarget {
     pub(crate) fn valid(self) -> bool {
-        let side_valid = |value| (1..=MAX_IMAGE_SIDE).contains(&value);
+        let side_valid = |value| (1..=MAX_RASTER_SIDE).contains(&value);
         match self {
             Self::Fit(bounds) => bounds.into_iter().all(side_valid),
             Self::Viewport {
@@ -271,6 +273,10 @@ impl Comic {
         self.skip_unsupported_media = skip;
     }
 
+    pub fn changes_page_list(&self, skip: bool) -> bool {
+        self.skip_unsupported_media != skip && self.supported_pages.len() != self.media.len()
+    }
+
     pub fn page_count(&self) -> usize {
         if self.skip_unsupported_media {
             self.supported_pages.len()
@@ -329,7 +335,7 @@ impl Comic {
     }
 
     pub fn read_page(&self, index: usize) -> Result<RgbaImage> {
-        self.read_page_fitted(index, [MAX_IMAGE_SIDE; 2])
+        self.read_page_fitted(index, [MAX_RASTER_SIDE; 2])
             .map(|page| page.pixels)
     }
 
@@ -388,6 +394,10 @@ impl Comic {
                 if matches!(result, Err(Error::DecoderReply)) {
                     *worker = None;
                 }
+                let result = Worker::retry_large(result, executable, |decoder| {
+                    stamp.verify(&file)?;
+                    decoder.image_file(&file, target)
+                });
                 stamp.verify(&file)?;
                 result
             }
@@ -401,18 +411,28 @@ impl Comic {
                 stamp.verify(file)?;
                 if restart {
                     let mut replacement = Worker::start(executable)?;
-                    let pages = replacement.open_archive(file);
-                    stamp.verify(file)?;
-                    if pages? != self.media {
-                        return Err(Error::DecoderReply);
-                    }
+                    self.load_archive(&mut replacement, file, *stamp)?;
                     *worker = replacement;
                 }
                 let result = worker.archive_page(index, target);
+                let result = Worker::retry_large(result, executable, |decoder| {
+                    stamp.verify(file)?;
+                    self.load_archive(decoder, file, *stamp)?;
+                    decoder.archive_page(index, target)
+                });
                 stamp.verify(file)?;
                 result
             }
         }
+    }
+
+    fn load_archive(&self, worker: &mut Worker, file: &File, stamp: FileStamp) -> Result<()> {
+        let pages = worker.open_archive(file);
+        stamp.verify(file)?;
+        if pages? != self.media {
+            return Err(Error::DecoderReply);
+        }
+        Ok(())
     }
 }
 
@@ -497,7 +517,7 @@ pub fn natural_cmp(left: &str, right: &str) -> Ordering {
 
 /// Preserve the aspect ratio when reducing an image for the renderer.
 pub fn scale_to_max_side(image: RgbaImage, max_side: u32) -> RgbaImage {
-    scale_to_fit(image, [max_side.max(1); 2], Scaler::Triangle).0
+    scale_to_fit(image, [max_side.max(1); 2], Scaler::Triangle, false).0
 }
 
 pub fn fitted_dimensions([width, height]: [u32; 2], [max_width, max_height]: [u32; 2]) -> [u32; 2] {
@@ -514,12 +534,13 @@ pub(crate) fn scale_to_fit(
     image: RgbaImage,
     bounds: [u32; 2],
     scaler: Scaler,
+    large: bool,
 ) -> (RgbaImage, Option<Scaler>) {
     let original = [image.width(), image.height()];
     let [width, height] = fitted_dimensions(original, bounds);
     if [width, height] == original {
         (image, None)
     } else {
-        (scaler.resize(&image, width, height), Some(scaler))
+        (scaler.resize(&image, width, height, large), Some(scaler))
     }
 }
