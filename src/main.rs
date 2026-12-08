@@ -6,6 +6,10 @@ use lanreading::{APP_ID, APP_NAME, comic::Comic, flatpak::in_application_sandbox
 use std::{ffi::OsStr, path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
+    if lanreading::process::disable_core_dumps().is_err() {
+        eprintln!("Could not disable reader core dumps.");
+        return ExitCode::FAILURE;
+    }
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
     if first.as_deref() == Some(OsStr::new("--benchmark-cache")) {
@@ -38,7 +42,7 @@ fn main() -> ExitCode {
         };
         for index in 0..comic.page_count() {
             if let Err(error) = comic.read_page(index) {
-                eprintln!("Page {} — {error}", index + 1);
+                eprintln!("Page {} — {error}", comic.source_page(index) + 1);
                 return ExitCode::FAILURE;
             }
         }
@@ -57,10 +61,6 @@ fn main() -> ExitCode {
     }
     if !in_application_sandbox() {
         eprintln!("Start the desktop reader with `flatpak run {APP_ID}`.");
-        return ExitCode::FAILURE;
-    }
-    if lanreading::process::disable_core_dumps().is_err() {
-        eprintln!("Could not disable desktop reader core dumps.");
         return ExitCode::FAILURE;
     }
     let cache_mode = match first.as_deref().and_then(|arg| arg.to_str()) {

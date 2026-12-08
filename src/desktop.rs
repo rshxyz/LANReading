@@ -1,7 +1,6 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
-    fmt::Display,
     num::NonZeroUsize,
     ops::Range,
     path::{Path, PathBuf},
@@ -21,6 +20,7 @@ use eframe::egui::{
 use lanreading::{
     APP_NAME, Error, Result,
     comic::{Comic, MAX_IMAGE_SIDE, PageRaster, RasterTarget, Scaler, fitted_dimensions},
+    decoder::DecoderLimit,
     library::{self, Entry, Folder, Scan, ScanScope, Sort},
     reading::Position,
     state::{self, LibraryIndex, ReadingProgress},
@@ -435,6 +435,7 @@ struct ReaderLayout {
     #[serde(rename = "scaler")]
     default_scaler: Scaler,
     source_sizing: bool,
+    skip_unsupported_media: bool,
 }
 
 impl Default for ReaderLayout {
@@ -448,6 +449,7 @@ impl Default for ReaderLayout {
             preload: Preload::default(),
             default_scaler: Scaler::Lanczos3,
             source_sizing: false,
+            skip_unsupported_media: false,
         }
     }
 }
@@ -607,7 +609,7 @@ impl OpenSource {
 
 enum Rendered {
     Image(RenderedPage),
-    Error(String),
+    Error(Error),
 }
 
 struct RenderedPage {
@@ -895,6 +897,7 @@ pub struct ReaderApp {
     textures: BTreeMap<usize, Rendered>,
     cache_override: Option<CacheMode>,
     source_sizing: bool,
+    skip_unsupported_media: bool,
     plan: PagePlan,
     plan_changed: Instant,
     preload: Preload,
@@ -1088,6 +1091,7 @@ impl ReaderApp {
             textures: BTreeMap::new(),
             cache_override: None,
             source_sizing: settings.reader.source_sizing,
+            skip_unsupported_media: settings.reader.skip_unsupported_media,
             plan: PagePlan::default(),
             plan_changed: Instant::now(),
             preload: settings.reader.preload,
@@ -1176,7 +1180,11 @@ impl ReaderApp {
             },
             Pick::Benchmark | Pick::BenchmarkFolder => {
                 if !self.benchmark.settings.disabled {
-                    self.benchmark.load(ctx, OpenSource::Selected(path));
+                    self.benchmark.load(
+                        ctx,
+                        OpenSource::Selected(path),
+                        self.skip_unsupported_media,
+                    );
                 }
             }
             Pick::Archive | Pick::ImageFolder => self.open(ctx, OpenSource::Selected(path)),
@@ -1506,7 +1514,6 @@ impl ReaderApp {
     }
 
     fn open(&mut self, ctx: &egui::Context, source: OpenSource) {
-        self.stop_cover_batch();
         self.generation = self.generation.wrapping_add(1);
         self.comic = None;
         self.open_source = Some(source.clone());
@@ -1527,9 +1534,11 @@ impl ReaderApp {
 
     fn reopen(&mut self, ctx: &egui::Context) {
         if let Some(source) = self.open_source.clone() {
-            let page = self
-                .reopen_page
-                .or(self.comic.as_ref().map(|_| self.position.page));
+            let page = self.reopen_page.or_else(|| {
+                self.comic
+                    .as_ref()
+                    .map(|comic| comic.source_page(self.position.page))
+            });
             self.open(ctx, source);
             self.reopen_page = page;
         }
@@ -1585,7 +1594,7 @@ impl ReaderApp {
         if let Some(comic) = &self.comic {
             let previous = self.position.page;
             self.position.set(page, comic.page_count());
-            self.jump = self.position.page + 1;
+            self.jump = comic.source_page(self.position.page) + 1;
             if self.position.page != previous {
                 self.record_progress();
             }
@@ -1601,7 +1610,7 @@ impl ReaderApp {
             } else {
                 self.position.previous(comic.page_count());
             }
-            self.jump = self.position.page + 1;
+            self.jump = comic.source_page(self.position.page) + 1;
             if self.position.page != previous {
                 self.record_progress();
             }
@@ -1610,11 +1619,10 @@ impl ReaderApp {
 
     fn record_progress(&mut self) {
         if let Some(comic) = &self.comic {
-            self.session_positions
-                .insert(comic.path.clone(), self.position.page);
+            let page = comic.saved_page(self.position.page);
+            self.session_positions.insert(comic.path.clone(), page);
             if self.progress.is_some() {
-                self.pending_progress
-                    .insert(comic.path.clone(), self.position.page);
+                self.pending_progress.insert(comic.path.clone(), page);
                 self.progress_due = Some(Instant::now() + Duration::from_millis(350));
             }
         }
@@ -1649,7 +1657,7 @@ impl ReaderApp {
             if let Some(comic) = &self.comic {
                 progress
                     .pages
-                    .insert(comic.path.clone(), self.position.page);
+                    .insert(comic.path.clone(), comic.saved_page(self.position.page));
             }
             Some(progress)
         } else {
@@ -1663,7 +1671,7 @@ impl ReaderApp {
         self.progress = None;
         if let Some(comic) = &self.comic {
             self.session_positions
-                .insert(comic.path.clone(), self.position.page);
+                .insert(comic.path.clone(), comic.saved_page(self.position.page));
         }
         self.pending_progress.clear();
         self.progress_due = None;
@@ -1722,6 +1730,7 @@ impl ReaderApp {
             preload: self.preload,
             default_scaler: self.default_scaler,
             source_sizing: self.source_sizing,
+            skip_unsupported_media: self.skip_unsupported_media,
         }
     }
 
@@ -1943,15 +1952,20 @@ impl ReaderApp {
         self.enforce_texture_budget(PAGE_CACHE_BYTES);
     }
 
-    fn show_comic(&mut self, comic: Comic) {
+    fn show_comic(&mut self, mut comic: Comic) {
         self.reload_saved_progress();
+        comic.set_skip_unsupported_media(self.skip_unsupported_media);
         let page = self
             .reopen_page
             .take()
-            .or_else(|| self.last_page(&comic.path))
+            .map(|page| comic.index_for_source_page(page))
+            .or_else(|| {
+                self.last_page(&comic.path)
+                    .map(|page| comic.index_for_saved_page(page))
+            })
             .unwrap_or_default();
         self.position.set(page, comic.page_count());
-        self.jump = self.position.page + 1;
+        self.jump = comic.source_page(self.position.page) + 1;
         self.comic = Some(Arc::new(comic));
     }
 
@@ -2027,8 +2041,7 @@ impl ReaderApp {
 
     fn advance_covers(&mut self, ctx: &egui::Context) {
         self.poll_covers(ctx);
-        if !self.thumbnail_view_enabled || !self.library_browser_active() || self.opening.is_some()
-        {
+        if !self.thumbnail_view_enabled || self.benchmark.is_comparing() {
             self.stop_cover_batch();
             return;
         }
@@ -2231,12 +2244,12 @@ impl ReaderApp {
                         self.preload_blocked = Some((index, bytes));
                         return;
                     }
-                    Rendered::Error(Error::Limit("page texture memory").to_string())
+                    Rendered::Error(Error::Limit("page texture memory"))
                 } else {
                     rendered_texture(ctx, load, target)
                 }
             }
-            Err(error) => Rendered::Error(error.to_string()),
+            Err(error) => Rendered::Error(error),
         };
         self.textures.insert(index, page);
     }
@@ -2560,8 +2573,12 @@ impl ReaderApp {
             if self.page_failure.is_some() || errors.peek().is_some() {
                 top_bar(ui, "reader-errors", true, |ui| {
                     if let Some((page, error)) = &self.page_failure {
-                        let label =
-                            comic_error_label(ui, &comic.page_file_path(*page), Some(*page), error);
+                        let label = comic_error_label(
+                            ui,
+                            &comic.page_file_path(*page),
+                            Some(comic.source_page(*page)),
+                            error,
+                        );
                         inset_label(ui, label);
                         let changed = matches!(error, Error::SourceChanged);
                         let action = if changed {
@@ -2574,8 +2591,12 @@ impl ReaderApp {
                         }
                     }
                     for (page, error) in errors {
-                        let label =
-                            comic_error_label(ui, &comic.page_file_path(page), Some(page), error);
+                        let label = comic_error_label(
+                            ui,
+                            &comic.page_file_path(page),
+                            Some(comic.source_page(page)),
+                            error,
+                        );
                         inset_label(ui, label);
                     }
                 });
@@ -2614,8 +2635,10 @@ impl ReaderApp {
         if let Some(comic) = &comic {
             self.position.set(page, comic.page_count());
         }
+        self.jump = comic
+            .as_ref()
+            .map_or(1, |comic| comic.source_page(self.position.page) + 1);
         self.comic = comic;
-        self.jump = self.position.page + 1;
         self.fit = fit;
         self.zoom = zoom;
         let mut reference = ui.new_child(
@@ -2929,10 +2952,11 @@ impl ReaderApp {
             return;
         }
         if let Some(entry) = items.open.cloned() {
-            self.stop_cover_batch();
             let source = OpenSource::Library(entry);
             if benchmarking {
-                self.benchmark.load(ui.ctx(), source);
+                self.stop_cover_batch();
+                self.benchmark
+                    .load(ui.ctx(), source, self.skip_unsupported_media);
             } else {
                 self.open(ui.ctx(), source);
             }
@@ -2998,8 +3022,14 @@ impl ReaderApp {
             {
                 self.step(true);
             }
-            if page_jump(ui, &mut self.jump, count) {
-                self.set_page(self.jump.saturating_sub(1));
+            let source_count = self
+                .comic
+                .as_ref()
+                .map_or(0, |comic| comic.source_page_count());
+            if page_jump(ui, &mut self.jump, source_count)
+                && let Some(comic) = &self.comic
+            {
+                self.set_page(comic.index_for_source_page(self.jump.saturating_sub(1)));
             }
         });
         let previous_fit = self.fit;
@@ -3344,6 +3374,20 @@ impl ReaderApp {
             {
                 self.report(error);
             }
+            let mut skip_media = self.skip_unsupported_media;
+            if ui
+                .checkbox(&mut skip_media, "Skip unsupported media")
+                .on_hover_text("Skip unsupported image and video files the next time you open a comic. Page numbers keep their original positions.")
+                .changed()
+            {
+                match self.edit_settings(|settings| {
+                    settings.reader.skip_unsupported_media = skip_media;
+                    Ok(())
+                }) {
+                    Ok(()) => self.skip_unsupported_media = skip_media,
+                    Err(error) => self.report(error),
+                }
+            }
             let mut bars = self.hidden_bars;
             for bar in TopBar::ALL {
                 let hidden = bar.hidden(&mut bars);
@@ -3540,14 +3584,35 @@ fn comic_error_label(
     ui: &egui::Ui,
     path: &Path,
     page: Option<usize>,
-    error: impl Display,
+    error: &Error,
 ) -> egui::Label {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let message = match page {
         Some(page) => format!("Page {} — {error}\n{}", page + 1, path.display()),
         None => format!("{error}\n{}", path.display()),
     };
-    egui::Label::new(RichText::new(message).color(ui.visuals().error_fg_color)).wrap()
+    let visuals = ui.visuals();
+    let color = if page.is_some()
+        && matches!(
+            error,
+            Error::DecoderLimit(
+                DecoderLimit::PageBytes { .. }
+                    | DecoderLimit::CompressedPageBytes { .. }
+                    | DecoderLimit::ImageDimensions { .. }
+                    | DecoderLimit::ImageDimensionsUnknown
+                    | DecoderLimit::ImageMemory
+                    | DecoderLimit::PageStreamBytes
+            )
+        ) {
+        if visuals.dark_mode {
+            egui::Color32::from_rgb(255, 216, 64)
+        } else {
+            egui::Color32::from_rgb(128, 95, 0)
+        }
+    } else {
+        visuals.error_fg_color
+    };
+    egui::Label::new(RichText::new(message).color(color)).wrap()
 }
 
 fn toolbar_text_width(ui: &mut egui::Ui, label: &str, style: egui::TextStyle) -> f32 {
@@ -3742,7 +3807,8 @@ impl eframe::App for ReaderApp {
         });
         if let Some(path) = path {
             if self.benchmark.is_open() {
-                self.benchmark.load(ctx, OpenSource::Selected(path));
+                self.benchmark
+                    .load(ctx, OpenSource::Selected(path), self.skip_unsupported_media);
             } else {
                 self.open(ctx, OpenSource::Selected(path));
             }
@@ -4487,11 +4553,30 @@ mod tests {
         );
         app.set_library_view(&ctx, true);
         labels = render(&mut app, None);
+        let (pending_cover, results) = mpsc::channel();
+        let cover_job = CoverJob::new(results);
+        let cover_stopped = cover_job.stopped.clone();
+        app.cover_job = Some(cover_job);
         let _ = render(&mut app, Some(labels["Issue 2"].center()));
         assert!(app.pending_open.is_some() || app.open.is_some());
         assert!(!app.library_view);
+        assert!(!cover_stopped.load(Ordering::Relaxed));
+        pending_cover
+            .send((
+                app.cover_generation,
+                cover_path.clone(),
+                Ok(make_texture(image::RgbaImage::new(18, 24), COVER_SIDE)),
+            ))
+            .expect("finish a cover while Reader is open");
+        app.advance_covers(&ctx);
+        let texture = app.covers[&cover_path]
+            .texture
+            .as_ref()
+            .expect("ready cover");
+        assert_eq!(texture.size(), [18, 24]);
         app.toggle_thumbnail_view(false)
             .expect("disable thumbnail view");
+        assert!(cover_stopped.load(Ordering::Relaxed));
         assert!(app.covers.is_empty());
         assert_eq!(start().library_layout, LibraryView::List);
     }
@@ -4781,12 +4866,7 @@ mod tests {
                             if ui.button("Open test comic").clicked() {
                                 app.set_library_view(&ctx, false);
                                 app.opening = Some(PathBuf::from("/private/example/oversize.cbz"));
-                                app.report_open_failure(
-                                    lanreading::decoder::DecoderLimit::PageBytes {
-                                        bytes: 90 * 1024 * 1024,
-                                    }
-                                    .into(),
-                                );
+                                app.report_open_failure(Error::Empty);
                             }
                         });
                     } else {
@@ -4816,7 +4896,7 @@ mod tests {
         assert!(!app.library_view);
         let output = frame(&mut app, vec![]);
         let filename = text_shape(&output, "oversize.cbz");
-        let error = text_shape(&output, "90 MiB > 64 MiB limit.");
+        let error = text_shape(&output, &Error::Empty.to_string());
         assert!(
             error
                 .galley
@@ -4935,11 +5015,12 @@ mod tests {
     }
 
     #[test]
-    fn failed_page_shows_its_full_path_in_red_below_the_filename() {
+    fn image_limit_shows_its_full_path_in_yellow_below_the_filename() {
         let folder = tempfile::tempdir().expect("temporary image folder");
         let page = folder.path().join("01.png");
         std::fs::write(&page, []).expect("indexable page");
         let ctx = egui::Context::default();
+        ctx.set_theme(egui::Theme::Dark);
         let mut app = ReaderApp::with_storage(&ctx, None, None, None);
         app.set_library_view(&ctx, false);
         app.show_comic(Comic::open(folder.path()).expect("open test comic"));
@@ -4947,7 +5028,7 @@ mod tests {
             width: 8192,
             height: 4097,
         });
-        app.textures.insert(0, Rendered::Error(error.to_string()));
+        app.textures.insert(0, Rendered::Error(error));
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -4964,13 +5045,9 @@ mod tests {
         let name = display_name(folder.path());
         let filename = text_shape(&output, &name);
         let error = text_shape(&output, "Page 1 — A safety limit");
-        assert!(
-            error
-                .galley
-                .job
-                .text
-                .contains("33,562,624 pixels > 33,554,432 pixel limit.")
-        );
+        assert!(error.galley.job.text.contains(
+            "Image (8,192 × 4,097 px) contains 33,562,624 pixels > 33,554,432 pixel limit."
+        ));
         assert!(
             error
                 .galley
@@ -4980,31 +5057,86 @@ mod tests {
         );
         assert_eq!(
             error.galley.job.sections[0].format.color,
-            ctx.style_of(ctx.theme()).visuals.error_fg_color
+            egui::Color32::from_rgb(255, 216, 64)
         );
         assert!(filename.visual_bounding_rect().bottom() < error.visual_bounding_rect().top());
         assert!(!app.show_full_path);
     }
 
     #[test]
-    fn thumbnail_preloading_advances_without_drawing() {
+    fn skipping_media_changes_page_turns_but_preserves_counter_spacing() {
+        let root = tempfile::tempdir().expect("temporary settings and images");
+        let settings_path = root.path().join("settings.json");
+        for name in ["1.png", "2.gif", "3.png", "4.png"] {
+            std::fs::write(root.path().join(name), []).expect("indexable file");
+        }
+        let ctx = egui::Context::default();
+        let new_app = || ReaderApp::with_storage(&ctx, None, None, Some(settings_path.clone()));
+        let open = || Comic::open(root.path()).expect("open mixed-media folder");
+        let mut app = new_app();
+        app.show_comic(open());
+        app.step(true);
+        assert_eq!(app.jump, 2, "the default shows the unsupported page");
+        app.edit_settings(|settings| {
+            settings.reader.skip_unsupported_media = true;
+            Ok(())
+        })
+        .expect("save media preference");
+
+        let mut restarted = new_app();
+        restarted.show_comic(open());
+        let toolbar = |app: &mut ReaderApp| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.reader_controls(ui);
+            });
+            output.textures_delta.clear();
+            [
+                text_shape(&output, "of 4").visual_bounding_rect().min,
+                text_shape(&output, "Fit page").visual_bounding_rect().min,
+            ]
+        };
+        assert_eq!(restarted.jump, 1);
+        let initial = toolbar(&mut restarted);
+        restarted.step(true);
+        assert_eq!(restarted.jump, 3);
+        assert_eq!(toolbar(&mut restarted), initial);
+        restarted.step(false);
+        assert_eq!(restarted.jump, 1);
+    }
+
+    #[test]
+    fn thumbnail_preloading_continues_in_reader() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().expect("temporary library");
-        for index in 0..COVER_BATCH + 2 {
-            std::fs::write(dir.path().join(format!("comic-{index:02}.cbz")), [])
-                .expect("create synthetic library entry");
+        let count = COVER_BATCH + 2;
+        for index in 0..count {
+            let comic = dir.path().join(format!("comic-{index:02}"));
+            std::fs::create_dir(&comic).expect("create image folder");
+            std::fs::write(comic.join("01.png"), []).expect("create indexable page");
         }
         let mut app = ReaderApp::with_storage(&ctx, None, None, None);
         app.entries = library::scan(&[dir.path().to_path_buf()])
             .expect("scan library")
             .entries;
         app.thumbnail_view_enabled = true;
+        app.advance_covers(&ctx);
+        assert!(app.cover_job.is_some());
+        let source = OpenSource::Library(app.entries[0].clone());
+        app.open(&ctx, source);
+        assert!(!app.library_view);
+
         let deadline = Instant::now() + Duration::from_secs(3);
-        while app.covers.len() < COVER_BATCH + 2 && Instant::now() < deadline {
+        while app.comic.is_none() || app.covers.len() < count {
+            assert!(
+                Instant::now() < deadline,
+                "Reader did not finish loading covers"
+            );
+            app.poll(&ctx);
             app.advance_covers(&ctx);
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(app.covers.len(), COVER_BATCH + 2);
+        app.set_library_view(&ctx, true);
+        assert_eq!(app.covers.len(), count);
     }
 
     #[test]
@@ -5769,6 +5901,7 @@ mod tests {
             preload: Preload::Twenty,
             default_scaler: Scaler::Mitchell,
             source_sizing: false,
+            skip_unsupported_media: false,
         };
         assert_eq!(restarted.reader_layout(), expected);
         assert_eq!(restarted.fit, Fit::Width);

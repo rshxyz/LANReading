@@ -2,7 +2,7 @@ use crate::{
     Error, Result,
     comic::{
         MAX_ARCHIVE_ENTRIES, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES, PageRaster, RasterTarget,
-        natural_cmp, scale_to_fit, visible_image,
+        natural_cmp, scale_to_fit, visible_media,
     },
     decoder::{DecoderLimit, MAX_COMPRESSED_PAGE_BYTES},
 };
@@ -22,11 +22,15 @@ const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(super) struct Archive {
     archive: ZipArchive<FileReader>,
-    pages: Vec<Member>,
+    pages: Vec<ArchivePage>,
+}
+
+struct ArchivePage {
+    name: Vec<u8>,
+    member: Option<Member>,
 }
 
 struct Member {
-    name: Vec<u8>,
     wayfinder: ZipArchiveEntryWayfinder,
     method: CompressionMethod,
     flags: EntryFlags,
@@ -72,16 +76,21 @@ impl Archive {
             if !names.insert(name.to_vec()) {
                 return Err(Error::Archive);
             }
-            if entry.is_dir() || !visible_image(&String::from_utf8_lossy(name)) {
+            if entry.is_dir() {
                 continue;
             }
+            let Some(supported) = visible_media(&String::from_utf8_lossy(name)) else {
+                continue;
+            };
             if pages.len() == MAX_PAGES {
                 return Err(DecoderLimit::PageCount.into());
             }
-            check_page_bytes(entry.uncompressed_size_hint())?;
-            let bytes = entry.compressed_size_hint();
-            if bytes > MAX_COMPRESSED_PAGE_BYTES {
-                return Err(DecoderLimit::CompressedPageBytes { bytes }.into());
+            if !supported {
+                pages.push(ArchivePage {
+                    name: name.to_vec(),
+                    member: None,
+                });
+                continue;
             }
             let method = entry.compression_method();
             let flags = entry.flags();
@@ -94,18 +103,20 @@ impl Archive {
             {
                 return Err(Error::Archive);
             }
-            pages.push(Member {
+            pages.push(ArchivePage {
                 name: name.to_vec(),
-                wayfinder: entry.wayfinder(),
-                method,
-                flags,
-                crc: entry.crc32(),
+                member: Some(Member {
+                    wayfinder: entry.wayfinder(),
+                    method,
+                    flags,
+                    crc: entry.crc32(),
+                }),
             });
         }
         if count != declared_count {
             return Err(Error::Archive);
         }
-        if pages.is_empty() {
+        if !pages.iter().any(|page| page.member.is_some()) {
             return Err(Error::Empty);
         }
         pages.sort_by(|a, b| {
@@ -118,15 +129,28 @@ impl Archive {
         Ok(Self { archive, pages })
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.pages.len()
+    pub(super) fn media(&self) -> Vec<u8> {
+        self.pages
+            .iter()
+            .map(|page| u8::from(page.member.is_some()))
+            .collect()
     }
 
     pub(super) fn read_page(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
         let page = self.pages.get(index).ok_or(Error::Empty)?;
+        let member = page.member.as_ref().ok_or(Error::UnsupportedPage)?;
+        let size = member.wayfinder.uncompressed_size_hint();
+        check_page_bytes(size)?;
+        let compressed_size = member.wayfinder.compressed_size_hint();
+        if compressed_size > MAX_COMPRESSED_PAGE_BYTES {
+            return Err(DecoderLimit::CompressedPageBytes {
+                bytes: compressed_size,
+            }
+            .into());
+        }
         let entry = self
             .archive
-            .get_entry(page.wayfinder)
+            .get_entry(member.wayfinder)
             .map_err(|_| Error::Archive)?;
         if entry.compressed_data_range().1 > self.archive.directory_offset() {
             return Err(Error::Archive);
@@ -136,17 +160,16 @@ impl Archive {
             .local_header(&mut buffer)
             .map_err(|_| Error::Archive)?;
         if local.file_path().as_ref() != page.name
-            || local.flags() != page.flags
-            || local.compression_method() != page.method
-            || (!page.flags.has_data_descriptor()
-                && (local.crc32() != page.crc
-                    || local.compressed_size_hint() != page.wayfinder.compressed_size_hint()
-                    || local.uncompressed_size_hint() != page.wayfinder.uncompressed_size_hint()))
+            || local.flags() != member.flags
+            || local.compression_method() != member.method
+            || (!member.flags.has_data_descriptor()
+                && (local.crc32() != member.crc
+                    || local.compressed_size_hint() != member.wayfinder.compressed_size_hint()
+                    || local.uncompressed_size_hint() != member.wayfinder.uncompressed_size_hint()))
         {
             return Err(Error::Archive);
         }
-        let size = page.wayfinder.uncompressed_size_hint();
-        let bytes = match page.method {
+        let bytes = match member.method {
             CompressionMethod::STORE => {
                 read_page_bytes(entry.verifying_reader(entry.reader()), size)
             }

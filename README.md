@@ -42,16 +42,26 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 
 ## Install the Flatpak
 
-Download the versioned x86-64 Flatpak. The bundle uses Freedesktop 26.08 and requires x86-64 Linux, Wayland, Vulkan, Landlock ABI 6 or newer, and seccomp. [GitHub Releases](https://github.com/rshxyz/LANReading/releases)
-
-Use the filename of the version you downloaded.
+Download the x86-64 Flatpak and run the commands with your downloaded filename. LANReading uses Freedesktop 26.08 and requires Wayland, Vulkan, Landlock ABI 6 or newer, and seccomp. [GitHub Releases](https://github.com/rshxyz/LANReading/releases)
 
 ```sh
-flatpak install --user --bundle --or-update ./LANReading-1.0.6-x86_64.flatpak
+flatpak install --user --bundle --or-update ./LANReading-1.0.7-x86_64.flatpak
 flatpak run org.local.LANReading//stable
 ```
 
-LANReading has read-only access to your configured Documents folder by default. To limit access to a comics folder, follow the Flatseal or terminal steps. [Share a folder with Flatpak](#share-a-folder-with-flatpak)
+Your Documents folder is available read-only by default. In LANReading, click **Add library folder**, choose a folder under **Locations**, then click **Add this folder**.
+
+### Limit access to your comics folder
+
+In Flatseal, open **LANReading → Filesystem**. Turn off Documents access and add the full path to your comics folder under **Other files**, ending it with `:ro`.
+
+Or run this command with your comics folder in place of `$HOME/Comics`.
+
+```sh
+flatpak override --user --nofilesystem=xdg-documents --filesystem="$HOME/Comics:ro" org.local.LANReading
+```
+
+Restart LANReading. The folder will appear under **Locations**.
 
 ## Session controls and launch options
 
@@ -62,6 +72,8 @@ LANReading has read-only access to your configured Documents folder by default. 
 - To open a comic at launch, pass its path after `flatpak run org.local.LANReading//stable`. For cache flags and diagnostic commands, see [Developer launch options](#developer-launch-options).
 
 Click the app name to go back to Library. Drag the title bar or its text buttons to move the window. Double-click the blank area to maximize or restore.
+
+Saved library folders are scanned at startup. **Refresh** scans the folder selected under **Browse** and its subfolders. Select **All folders** to scan every library. **Folders** marks unavailable libraries, and their comics and covers disappear until a refresh finds them again. An incomplete refresh keeps entries from locations it couldn’t inspect.
 
 ## Shortcuts
 
@@ -84,11 +96,12 @@ Settings are saved as you change them.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Enable thumbnail view | Off | Adds a cover grid and preloads covers while browsing the library. |
+| Enable thumbnail view | Off | Adds a cover grid and preloads covers in Library and Reader. |
 | Save library folders to disk | Off | Keeps your library folders and lets you choose a startup folder. |
 | Save reading positions to disk | Off | Resumes reading across launches. |
 | Show full file path in Reader | Off | Shows the full path in the filename bar. Comic errors always show the affected path in the reader. |
 | Load pages at source file resolution | Off | Keeps source dimensions up to the graphics limit. |
+| Skip unsupported media | Off | Jumps over unsupported image and video files when opening a comic. Page numbers keep their original positions. Leave it off to see a placeholder for each unsupported page. |
 | Hide navigation bar in Reader | Off | Hides the navigation bar in Reader. |
 | Hide Reader controls | Off | Hides the controls above the page. |
 | Hide filename bar | Off | Hides the filename and page details. |
@@ -105,22 +118,6 @@ Settings are saved as you change them.
 | Benchmark Reader | The middle and right downsamplers. They start at Triangle and Lanczos3. |
 
 **Name A–Z** and **Name Z–A** sort full filenames. Choose **Comic title A–Z** to put an unnumbered comic before its numbered issues. This option compares titles first and uses the archive extension to break ties. Both styles sort digits numerically.
-
-## Share a folder with Flatpak
-
-In Flatseal, open **LANReading → Filesystem** and add each comic folder under **Other files** with `:ro` at the end, such as `/path/to/Comics:ro`. To limit access to just those folders, disable the `xdg-documents:ro` grant.
-
-From the terminal, replace the Documents grant with a read-only grant for your comics folder. Substitute your folder path for `$HOME/Comics`.
-
-```sh
-flatpak override --user --nofilesystem=xdg-documents --filesystem="$HOME/Comics:ro" org.local.LANReading
-```
-
-Restart LANReading. **Add library folder** starts at **Locations**, which lists the available read-only folders by their full paths. You can also enter a shared folder's full path.
-
-Browse to the folder you want and select **Add this folder**. A folder with comics and no subfolders can be added directly.
-
-LANReading scans saved folders on startup. **Refresh** scans the folder selected under **Browse**, including its subfolders. Choose **All folders** to refresh every configured folder. **Folders** marks unavailable roots. The library drops their comics and covers until a refresh finds them again. An incomplete refresh keeps entries from locations it couldn’t inspect.
 
 ## Library data on disk
 
@@ -147,6 +144,7 @@ Dotted names describe nested keys in `settings.json`. Omitted keys use the defau
 | `privacy.thumbnail_view_enabled` | `false` | `true` enables the thumbnail view, `false` disables it |
 | `privacy.show_full_path` | `false` | `true` shows the full path in the filename bar, `false` shows the filename |
 | `reader.source_sizing` | `false` | `true` keeps source resolution within graphics limits, `false` sizes pages for the viewport |
+| `reader.skip_unsupported_media` | `false` | `true` skips unsupported image and video entries, `false` shows their placeholders |
 | `reader.hidden_bars.navigation` | `false` | `true` hides the navigation bar, `false` shows it |
 | `reader.hidden_bars.reader` | `false` | `true` hides the Reader controls, `false` shows them |
 | `reader.hidden_bars.filename` | `false` | `true` hides the filename bar, `false` shows it |
@@ -208,7 +206,7 @@ wgpu renders the egui interface with Vulkan. The CPU decodes and downsamples pag
 | Option | Action |
 | --- | --- |
 | `--native-cache` / `--viewport-cache` | Use source-resolution or viewport-sized textures for this launch. |
-| `--check COMIC_OR_IMAGE_FOLDER` | Diagnostic used mainly by automated tests. Checks supported pages in order and exits at the first failure. Page errors include the page number and reason. Output omits file paths. |
+| `--check COMIC_OR_IMAGE_FOLDER` | Diagnostic used mainly by automated tests. Checks supported pages in order and exits at the first failure. Page errors include the original page number and reason. Output omits file paths. |
 | `--benchmark-cache roundtrip COMIC` / `--benchmark-cache jumps COMIC` | Print cache timings as CSV. |
 | `--version` / `--help` | Print the version or usage. |
 

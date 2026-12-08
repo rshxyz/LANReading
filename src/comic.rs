@@ -122,7 +122,9 @@ impl FileStamp {
 #[derive(Debug)]
 pub struct Comic {
     pub path: PathBuf,
-    count: usize,
+    media: Vec<bool>,
+    supported_pages: Vec<usize>,
+    skip_unsupported_media: bool,
     source: Source,
 }
 
@@ -131,10 +133,16 @@ pub(crate) fn default_decoder() -> Result<PathBuf> {
 }
 
 pub fn image_path(path: &Path) -> bool {
-    matches!(
-        extension(path).as_str(),
-        "jpg" | "jpeg" | "png" | "webp" | "bmp"
-    )
+    media_support(path) == Some(true)
+}
+
+fn media_support(path: &Path) -> Option<bool> {
+    match extension(path).as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "bmp" => Some(true),
+        "gif" | "apng" | "avif" | "heic" | "heif" | "jxl" | "tif" | "tiff" | "svg" | "mp4"
+        | "m4v" | "webm" | "mov" | "mkv" | "avi" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn archive_path(path: &Path) -> bool {
@@ -148,11 +156,14 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-pub(crate) fn visible_image(name: &str) -> bool {
-    image_path(Path::new(name))
-        && !name
-            .split('/')
-            .any(|p| p.starts_with('.') || p == "__MACOSX")
+pub(crate) fn visible_media(name: &str) -> Option<bool> {
+    if name
+        .split('/')
+        .any(|p| p.starts_with('.') || p == "__MACOSX")
+    {
+        return None;
+    }
+    media_support(Path::new(name))
 }
 
 impl Comic {
@@ -184,7 +195,7 @@ impl Comic {
 
     fn from_file(path: PathBuf, file: File, executable: &Path) -> Result<Self> {
         let metadata = file.metadata()?;
-        let (source, count) = if metadata.is_dir() {
+        let (source, media) = if metadata.is_dir() {
             let mut pages = Vec::new();
             let entries = Dir::read_from(&file).map_err(io::Error::from)?;
             for (count, entry) in entries.enumerate() {
@@ -194,7 +205,7 @@ impl Comic {
                 let entry = entry.map_err(io::Error::from)?;
                 let name = OsStr::from_bytes(entry.file_name().to_bytes());
                 if matches!(entry.file_type(), FileType::RegularFile | FileType::Unknown)
-                    && visible_image(&name.to_string_lossy())
+                    && visible_media(&name.to_string_lossy()).is_some()
                 {
                     if pages.len() == MAX_PAGES {
                         return Err(Error::Limit("more than 10,000 pages"));
@@ -206,13 +217,13 @@ impl Comic {
                     }
                 }
             }
-            if pages.is_empty() {
-                return Err(Error::Empty);
-            }
             pages.sort_by(|(a, _), (b, _)| {
                 natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()).then_with(|| a.cmp(b))
             });
-            let count = pages.len();
+            let media = pages
+                .iter()
+                .map(|(name, _)| image_path(Path::new(name)))
+                .collect();
             (
                 Source::Folder {
                     directory: file,
@@ -220,12 +231,12 @@ impl Comic {
                     executable: executable.to_path_buf(),
                     worker: Mutex::new(None),
                 },
-                count,
+                media,
             )
         } else if metadata.is_file() && archive_path(&path) {
             let stamp = FileStamp::new(&metadata);
             let mut worker = Worker::start(executable)?;
-            let count = worker.open_archive(&file);
+            let media = worker.open_archive(&file);
             stamp.verify(&file)?;
             (
                 Source::Archive {
@@ -234,30 +245,86 @@ impl Comic {
                     executable: executable.to_path_buf(),
                     worker: Mutex::new(worker),
                 },
-                count?,
+                media?,
             )
         } else {
             return Err(Error::Unsupported);
         };
+        let supported_pages: Vec<_> = media
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &supported)| supported.then_some(index))
+            .collect();
+        if supported_pages.is_empty() {
+            return Err(Error::Empty);
+        }
         Ok(Self {
             path,
-            count,
+            media,
+            supported_pages,
+            skip_unsupported_media: true,
             source,
         })
     }
 
+    pub fn set_skip_unsupported_media(&mut self, skip: bool) {
+        self.skip_unsupported_media = skip;
+    }
+
     pub fn page_count(&self) -> usize {
-        self.count
+        if self.skip_unsupported_media {
+            self.supported_pages.len()
+        } else {
+            self.source_page_count()
+        }
+    }
+
+    pub fn source_page_count(&self) -> usize {
+        self.media.len()
+    }
+
+    pub fn source_page(&self, index: usize) -> usize {
+        if self.skip_unsupported_media {
+            self.supported_pages[index]
+        } else {
+            index
+        }
+    }
+
+    pub fn index_for_source_page(&self, page: usize) -> usize {
+        if self.skip_unsupported_media {
+            self.supported_index_at(page)
+        } else {
+            page.min(self.source_page_count() - 1)
+        }
+    }
+
+    // Reading progress is indexed by supported pages, including in older profiles.
+    pub fn saved_page(&self, index: usize) -> usize {
+        self.supported_index_at(self.source_page(index))
+    }
+
+    fn supported_index_at(&self, source_page: usize) -> usize {
+        self.supported_pages
+            .partition_point(|&page| page < source_page)
+            .min(self.supported_pages.len() - 1)
+    }
+
+    pub fn index_for_saved_page(&self, index: usize) -> usize {
+        let index = index.min(self.supported_pages.len() - 1);
+        if self.skip_unsupported_media {
+            index
+        } else {
+            self.supported_pages[index]
+        }
     }
 
     pub fn page_file_path(&self, index: usize) -> Cow<'_, Path> {
         match &self.source {
-            Source::Folder { pages, .. } => pages
-                .get(index)
-                .map_or(Cow::Borrowed(self.path.as_path()), |(name, _)| {
-                    Cow::Owned(self.path.join(name))
-                }),
-            Source::Archive { .. } => Cow::Borrowed(&self.path),
+            Source::Folder { pages, .. } if index < self.page_count() => {
+                Cow::Owned(self.path.join(&pages[self.source_page(index)].0))
+            }
+            _ => Cow::Borrowed(&self.path),
         }
     }
 
@@ -279,11 +346,15 @@ impl Comic {
     }
 
     fn render_page(&self, index: usize, target: RasterTarget, restart: bool) -> Result<PageRaster> {
-        if index >= self.count {
+        if index >= self.page_count() {
             return Err(Error::Empty);
         }
         if !target.valid() {
             return Err(Error::Limit("invalid page raster bounds"));
+        }
+        let index = self.source_page(index);
+        if !self.media[index] {
+            return Err(Error::UnsupportedPage);
         }
         match &self.source {
             Source::Folder {
@@ -332,7 +403,7 @@ impl Comic {
                     let mut replacement = Worker::start(executable)?;
                     let pages = replacement.open_archive(file);
                     stamp.verify(file)?;
-                    if pages? != self.count {
+                    if pages? != self.media {
                         return Err(Error::DecoderReply);
                     }
                     *worker = replacement;

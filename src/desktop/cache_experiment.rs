@@ -58,6 +58,7 @@ impl Trial {
         app.library_view = false;
         app.cache_override = Some(mode);
         app.preload = Preload::EntireComic;
+        app.skip_unsupported_media = true;
         let pages = comic.page_count();
         app.show_comic(comic);
         Ok(Self { ctx, app, pages })
@@ -80,9 +81,13 @@ impl Trial {
     fn ready(&self) -> Result<bool, BenchmarkError> {
         let index = self.app.position.page;
         match self.app.textures.get(&index) {
-            Some(Rendered::Error(reason)) => Err(BenchmarkError::Page {
-                number: index + 1,
-                reason: reason.clone(),
+            Some(Rendered::Error(error)) => Err(BenchmarkError::Page {
+                number: self
+                    .app
+                    .comic
+                    .as_ref()
+                    .map_or(index + 1, |comic| comic.source_page(index) + 1),
+                reason: error.to_string(),
             }),
             Some(page) => Ok(page.fits(self.app.plan.target(index), false)),
             None => Ok(false),

@@ -142,6 +142,47 @@ fn opens_deflated_cbz_in_natural_order_without_extracting_pages() {
 }
 
 #[test]
+fn mixed_media_retains_source_page_numbers_in_archives_and_folders() {
+    let root = tempfile::tempdir().expect("create mixed-media fixture");
+    let folder = root.path().join("images");
+    fs::create_dir(&folder).expect("create image folder");
+    let path = root.path().join("mixed.cbz");
+    let first = png(4, 6, [150, 65, 25, 255]);
+    let third = png(6, 4, [25, 65, 150, 255]);
+    let files: [(&str, &[u8]); 5] = [
+        ("3.png", &third),
+        ("ComicInfo.xml", b"metadata"),
+        ("2.gif", b"skipped media"),
+        ("4.png", &first),
+        ("1.png", &first),
+    ];
+    archive(&path, &files);
+    for (name, bytes) in files {
+        fs::write(folder.join(name), bytes).expect("write image-folder entry");
+    }
+
+    for source in [&path, &folder] {
+        let mut comic = open(source).expect("open mixed-media comic");
+        assert_eq!(comic.source_page_count(), 4);
+        assert_eq!(comic.page_count(), 3);
+        assert_eq!((comic.source_page(0), comic.source_page(1)), (0, 2));
+        assert_eq!(comic.index_for_source_page(1), 1);
+        assert_eq!(
+            comic.read_page(1).expect("decode page 3").dimensions(),
+            (6, 4)
+        );
+        comic.set_skip_unsupported_media(false);
+        assert_eq!(comic.page_count(), 4);
+        assert!(matches!(comic.read_page(1), Err(Error::UnsupportedPage)));
+        assert_eq!(comic.index_for_saved_page(1), 2);
+        assert_eq!(comic.saved_page(2), 1);
+    }
+
+    archive(&path, &[("video.mp4", b"skipped media")]);
+    assert!(matches!(open(&path), Err(Error::Empty)));
+}
+
+#[test]
 fn viewport_fits_comic_pages_and_exempts_tall_strips() {
     let root = tempfile::tempdir().expect("create temporary directory");
     let path = root.path().join("mixed.cbz");
@@ -430,7 +471,7 @@ fn a_decoder_exit_can_be_retried_on_the_same_archive() {
     let failing = root.path().join("decoder-fixture");
     fs::write(
         &failing,
-        b"#!/bin/sh\nset -eu\nprintf '\\000'\ndd bs=1 count=1 of=/dev/null status=none\nprintf '\\000\\001\\000\\000\\000'\ndd bs=1 count=17 of=/dev/null status=none\n",
+        b"#!/bin/sh\nset -eu\nprintf '\\000'\ndd bs=1 count=1 of=/dev/null status=none\nprintf '\\000\\001\\000\\000\\000\\001'\ndd bs=1 count=17 of=/dev/null status=none\n",
     )
     .expect("write decoder fixture");
     fs::set_permissions(&failing, fs::Permissions::from_mode(0o700))
@@ -536,23 +577,15 @@ fn reports_image_dimensions_and_page_size_limits() {
     for ((width, height), expected) in [
         (
             (32_769u32, 1u32),
-            "Image width is 32,769 pixels > 32,768 pixel limit.",
+            "Image (32,769 × 1 px) exceeds the 32,768 px limit per side.",
         ),
         (
             (1, 32_769),
-            "Image height is 32,769 pixels > 32,768 pixel limit.",
+            "Image (1 × 32,769 px) exceeds the 32,768 px limit per side.",
         ),
         (
             (8192, 4097),
-            "Image contains 33,562,624 pixels > 33,554,432 pixel limit.",
-        ),
-        (
-            (32_769, 32_769),
-            concat!(
-                "Image width is 32,769 pixels > 32,768 pixel limit. ",
-                "Image height is 32,769 pixels > 32,768 pixel limit. ",
-                "Image contains 1,073,807,361 pixels > 33,554,432 pixel limit."
-            ),
+            "Image (8,192 × 4,097 px) contains 33,562,624 pixels > 33,554,432 pixel limit.",
         ),
     ] {
         let mut header = png(1, 1, [255, 0, 0, 255]);
@@ -588,7 +621,7 @@ fn reports_image_dimensions_and_page_size_limits() {
 }
 
 #[test]
-fn accepts_a_64_mib_page_and_rejects_a_larger_archive_member() {
+fn accepts_a_64_mib_page_and_can_turn_past_a_larger_archive_member() {
     let root = tempfile::tempdir().expect("create temporary directory");
     let folder = root.path().join("images");
     fs::create_dir(&folder).expect("create image folder");
@@ -621,6 +654,10 @@ fn accepts_a_64_mib_page_and_rejects_a_larger_archive_member() {
             &mut zip,
         )
         .expect("write ZIP page");
+        zip.start_file("02.png", options)
+            .expect("add another ZIP page");
+        zip.write_all(&png(3, 4, [60, 80, 100, 255]))
+            .expect("write the next ZIP page");
         zip.finish().expect("finish archive");
         path
     };
@@ -633,13 +670,20 @@ fn accepts_a_64_mib_page_and_rejects_a_larger_archive_member() {
         (4, 3)
     );
 
-    let above = archive("above.cbz", MAX_PAGE_BYTES + 1);
-    let error = open(&above).expect_err("reject oversized archive page");
+    let above = open(&archive("above.cbz", MAX_PAGE_BYTES + 1))
+        .expect("open archive with an oversized page");
+    let error = above
+        .read_page(0)
+        .expect_err("reject oversized archive page");
     assert!(matches!(
         error,
         Error::DecoderLimit(DecoderLimit::PageBytes { bytes }) if bytes == MAX_PAGE_BYTES + 1
     ));
     assert!(error.to_string().contains("64 MiB + 1 byte > 64 MiB limit"));
+    assert_eq!(
+        above.read_page(1).expect("decode next page").dimensions(),
+        (3, 4)
+    );
 }
 
 #[test]

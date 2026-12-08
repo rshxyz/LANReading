@@ -25,6 +25,8 @@ pub enum Error {
     Empty,
     #[error("This image is damaged or uses an unsupported format.")]
     Image,
+    #[error("This page uses an unsupported image or video format.")]
+    UnsupportedPage,
     #[error("A safety limit was exceeded: {0}.")]
     Limit(&'static str),
     #[error("A safety limit was exceeded. {0}")]

@@ -249,7 +249,7 @@ pub(super) struct ScalerBenchmark {
     pub(super) settings: BenchmarkSettings,
     view: BenchmarkView,
     revision: u64,
-    pending: Option<OpenSource>,
+    pending: Option<(OpenSource, bool)>,
     opening: Option<PathBuf>,
     job: Option<Job<(u64, Result<Output>)>>,
     comic: Option<Arc<Comic>>,
@@ -326,7 +326,7 @@ impl ScalerBenchmark {
         }
         Some((
             comic.page_file_path(self.page),
-            Some(self.page),
+            Some(comic.source_page(self.page)),
             shown.as_ref().err()?,
         ))
     }
@@ -335,10 +335,10 @@ impl ScalerBenchmark {
         (self.comic.clone(), self.page, self.fit, self.zoom)
     }
 
-    pub(super) fn load(&mut self, ctx: &egui::Context, source: OpenSource) {
+    pub(super) fn load(&mut self, ctx: &egui::Context, source: OpenSource, skip_media: bool) {
         self.reset_comic();
         self.opening = Some(source.path().to_path_buf());
-        self.pending = Some(source);
+        self.pending = Some((source, skip_media));
         if self.is_open() {
             self.compare();
         }
@@ -453,11 +453,15 @@ impl ScalerBenchmark {
             }
         }
         if self.job.is_none()
-            && let Some(source) = self.pending.take()
+            && let Some((source, skip_media)) = self.pending.take()
         {
             let revision = self.revision;
             self.job = Some(Job::start(ctx, move || {
-                (revision, source.open().map(Output::Opened))
+                let result = source.open().map(|mut comic| {
+                    comic.set_skip_unsupported_media(skip_media);
+                    Output::Opened(comic)
+                });
+                (revision, result)
             }));
         }
     }
@@ -522,9 +526,13 @@ impl ScalerBenchmark {
             {
                 self.set_page(self.page + 1);
             }
-            let mut page = self.page + 1;
-            if page_jump(ui, &mut page, pages) {
-                self.set_page(page - 1);
+            let (mut page, source_pages) = self.comic.as_ref().map_or((1, 0), |comic| {
+                (comic.source_page(self.page) + 1, comic.source_page_count())
+            });
+            if page_jump(ui, &mut page, source_pages)
+                && let Some(comic) = &self.comic
+            {
+                self.set_page(comic.index_for_source_page(page.saturating_sub(1)));
             }
         });
         let previous_fit = self.fit;
@@ -735,7 +743,7 @@ impl ScalerBenchmark {
                             let label = comic_error_label(
                                 ui,
                                 &comic.page_file_path(request.page),
-                                Some(request.page),
+                                Some(comic.source_page(request.page)),
                                 error,
                             );
                             ui.put(rect, label);
@@ -1389,7 +1397,11 @@ mod tests {
         let ctx = egui::Context::default();
         let mut benchmark = ScalerBenchmark::new(BenchmarkSettings::default());
         benchmark.browse();
-        benchmark.load(&ctx, OpenSource::Selected(folder.path().to_path_buf()));
+        benchmark.load(
+            &ctx,
+            OpenSource::Selected(folder.path().to_path_buf()),
+            false,
+        );
         assert!(benchmark.is_comparing());
         benchmark.deactivate();
 

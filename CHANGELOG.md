@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.7
+
+- Put the read-only folder setup alongside the Flatpak install instructions.
+- Keep loading library covers in the background while you read.
+- Show oversized pages as yellow warnings and let you turn past them. Include image dimensions and the exceeded limit when available.
+- Add an optional **Skip unsupported media** setting for mixed-media comics. Skipping preserves original page numbers in the existing toolbar.
+- Disable core dumps for command-line diagnostics as well as the desktop reader.
+
 ## 1.0.6
 
 - Explain how to grant read-only access to just your comics folder during Flatpak setup.

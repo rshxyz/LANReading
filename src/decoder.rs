@@ -5,7 +5,10 @@ use crate::{
         Scaler, fitted_dimensions,
     },
 };
-use image::RgbaImage;
+use image::{
+    RgbaImage,
+    error::{LimitError, LimitErrorKind},
+};
 use rustix::{
     fd::{AsFd, OwnedFd},
     net::{
@@ -50,7 +53,10 @@ pub enum DecoderLimit {
     CompressedPageBytes { bytes: u64 },
     #[error("{}", image_dimensions_message(*.width, *.height))]
     ImageDimensions { width: u32, height: u32 },
-    #[error("The decoder rejected the image dimensions.")]
+    #[error(
+        "The image library rejected the dimensions and reported “{}”.",
+        LimitError::from_kind(LimitErrorKind::DimensionError)
+    )]
     ImageDimensionsUnknown,
     #[error("Decoding an image exceeds the 256 MiB allocation limit.")]
     ImageMemory,
@@ -84,23 +90,20 @@ fn grouped(value: u64) -> String {
 
 fn image_dimensions_message(width: u32, height: u32) -> String {
     let [width, height] = [width, height].map(u64::from);
-    let side_limit = u64::from(MAX_IMAGE_SIDE);
-    [
-        ("Image width is", width, side_limit),
-        ("Image height is", height, side_limit),
-        ("Image contains", width * height, MAX_IMAGE_PIXELS),
-    ]
-    .into_iter()
-    .filter(|&(_, actual, limit)| actual > limit)
-    .map(|(label, actual, limit)| {
+    let image = format!("Image ({} × {} px)", grouped(width), grouped(height));
+    let pixels = width * height;
+    if pixels > MAX_IMAGE_PIXELS {
         format!(
-            "{label} {} pixels > {} pixel limit.",
-            grouped(actual),
-            grouped(limit)
+            "{image} contains {} pixels > {} pixel limit.",
+            grouped(pixels),
+            grouped(MAX_IMAGE_PIXELS)
         )
-    })
-    .collect::<Vec<_>>()
-    .join(" ")
+    } else {
+        format!(
+            "{image} exceeds the {} px limit per side.",
+            grouped(u64::from(MAX_IMAGE_SIDE))
+        )
+    }
 }
 
 impl DecoderLimit {
@@ -191,7 +194,7 @@ impl Worker {
         }
     }
 
-    pub(crate) fn open_archive(&mut self, file: &File) -> Result<usize> {
+    pub(crate) fn open_archive(&mut self, file: &File) -> Result<Vec<bool>> {
         self.exchange(|worker| {
             worker.send_file(OPEN_ARCHIVE, file)?;
             let mut reply = worker.reply();
@@ -200,7 +203,14 @@ impl Worker {
             if !(1..=MAX_PAGES).contains(&pages) {
                 return Err(Error::DecoderReply);
             }
-            Ok(pages)
+            let mut media = vec![0; pages];
+            reply
+                .read_exact(&mut media)
+                .map_err(|_| Error::DecoderReply)?;
+            if !media.contains(&1) || media.iter().any(|&supported| supported > 1) {
+                return Err(Error::DecoderReply);
+            }
+            Ok(media.into_iter().map(|supported| supported == 1).collect())
         })
     }
 
@@ -357,6 +367,7 @@ impl Reply<'_> {
             2 => Err(Error::Empty),
             3 => Err(Error::Image),
             5 => Err(Error::UnsafePath),
+            16 => Err(Error::UnsupportedPage),
             status => Err(DecoderLimit::read(status, self)?.into()),
         }
     }
@@ -411,6 +422,7 @@ fn write_response<T>(
                 Error::Empty => 2,
                 Error::Image => 3,
                 Error::UnsafePath => 5,
+                Error::UnsupportedPage => 16,
                 _ => 6,
             };
             output.write_all(&[status])?;
@@ -509,12 +521,13 @@ pub fn serve() -> Result<()> {
         match (tag, file) {
             (OPEN_ARCHIVE, Some(file)) if archive.is_none() => {
                 let result = archive::Archive::open(file).map(|opened| {
-                    let count = opened.len();
+                    let media = opened.media();
                     archive = Some(opened);
-                    count as u32
+                    media
                 });
-                write_response(&mut output, result, |out, count| {
-                    out.write_all(&count.to_le_bytes())
+                write_response(&mut output, result, |out, media| {
+                    out.write_all(&(media.len() as u32).to_le_bytes())?;
+                    out.write_all(&media)
                 })?;
             }
             (READ_PAGE, None) => {
