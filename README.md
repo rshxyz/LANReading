@@ -45,7 +45,7 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 Download the x86-64 Flatpak and run the commands with your downloaded filename. LANReading uses Freedesktop 26.08 and requires Wayland, Vulkan, Landlock ABI 6 or newer, and seccomp. [GitHub Releases](https://github.com/rshxyz/LANReading/releases)
 
 ```sh
-flatpak install --user --bundle --or-update ./LANReading-1.0.8-x86_64.flatpak
+flatpak install --user --bundle --or-update ./LANReading-1.0.9-x86_64.flatpak
 flatpak run org.local.LANReading//stable
 ```
 
