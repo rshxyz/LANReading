@@ -21,6 +21,7 @@ pub(crate) const STANDARD_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 pub const MAX_IMAGE_PIXELS: u64 = 9_000 * 13_500;
 pub const MAX_IMAGE_SIDE: u32 = 32_768;
 pub const MAX_RASTER_SIDE: u32 = 8192;
+pub const COVER_SIDE: u32 = 192;
 pub const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 pub const MAX_PAGES: usize = 10_000;
 
@@ -75,6 +76,13 @@ impl RasterTarget {
             _ => Scaler::Triangle,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageRead {
+    Read,
+    Retry,
+    Cover,
 }
 
 #[derive(Debug)]
@@ -334,6 +342,15 @@ impl Comic {
         }
     }
 
+    /// A cover only probes large pages. Never queue a large worker for background work.
+    pub fn read_cover(&self) -> Result<PageRaster> {
+        self.render_page(
+            self.index_for_saved_page(0),
+            RasterTarget::Fit([COVER_SIDE; 2]),
+            PageRead::Cover,
+        )
+    }
+
     pub fn read_page(&self, index: usize) -> Result<RgbaImage> {
         self.read_page_fitted(index, [MAX_RASTER_SIDE; 2])
             .map(|page| page.pixels)
@@ -344,14 +361,19 @@ impl Comic {
     }
 
     pub fn read_page_raster(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
-        self.render_page(index, target, false)
+        self.render_page(index, target, PageRead::Read)
     }
 
     pub fn retry_page_raster(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
-        self.render_page(index, target, true)
+        self.render_page(index, target, PageRead::Retry)
     }
 
-    fn render_page(&self, index: usize, target: RasterTarget, restart: bool) -> Result<PageRaster> {
+    fn render_page(
+        &self,
+        index: usize,
+        target: RasterTarget,
+        mode: PageRead,
+    ) -> Result<PageRaster> {
         if index >= self.page_count() {
             return Err(Error::Empty);
         }
@@ -381,7 +403,7 @@ impl Comic {
                 }
                 let mut worker = worker.lock().map_err(|_| Error::Worker)?;
                 stamp.verify(&file)?;
-                if restart {
+                if mode == PageRead::Retry {
                     *worker = None;
                 }
                 if worker.is_none() {
@@ -394,10 +416,14 @@ impl Comic {
                 if matches!(result, Err(Error::DecoderReply)) {
                     *worker = None;
                 }
-                let result = Worker::retry_large(result, executable, |decoder| {
-                    stamp.verify(&file)?;
-                    decoder.image_file(&file, target)
-                });
+                let result = if mode == PageRead::Cover {
+                    result
+                } else {
+                    Worker::retry_large(result, executable, |decoder| {
+                        stamp.verify(&file)?;
+                        decoder.image_file(&file, target)
+                    })
+                };
                 stamp.verify(&file)?;
                 result
             }
@@ -409,17 +435,21 @@ impl Comic {
             } => {
                 let mut worker = worker.lock().map_err(|_| Error::Worker)?;
                 stamp.verify(file)?;
-                if restart {
+                if mode == PageRead::Retry {
                     let mut replacement = Worker::start(executable)?;
                     self.load_archive(&mut replacement, file, *stamp)?;
                     *worker = replacement;
                 }
                 let result = worker.archive_page(index, target);
-                let result = Worker::retry_large(result, executable, |decoder| {
-                    stamp.verify(file)?;
-                    self.load_archive(decoder, file, *stamp)?;
-                    decoder.archive_page(index, target)
-                });
+                let result = if mode == PageRead::Cover {
+                    result
+                } else {
+                    Worker::retry_large(result, executable, |decoder| {
+                        stamp.verify(file)?;
+                        self.load_archive(decoder, file, *stamp)?;
+                        decoder.archive_page(index, target)
+                    })
+                };
                 stamp.verify(file)?;
                 result
             }

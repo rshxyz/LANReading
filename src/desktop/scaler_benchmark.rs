@@ -375,10 +375,10 @@ impl ScalerBenchmark {
         }
     }
 
-    pub(super) fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn shortcuts(&mut self, ctx: &egui::Context, escape: bool) -> bool {
         let key = |key| ctx.input(|input| input.key_pressed(key));
         let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-        if key(Key::Escape) {
+        if escape {
             if fullscreen {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             } else {

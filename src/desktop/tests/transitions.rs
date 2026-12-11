@@ -1,0 +1,471 @@
+use super::*;
+use std::fs;
+
+fn window(dir: &Path, ctx: &egui::Context) -> ReaderApp {
+    ReaderApp::with_storage(
+        ctx,
+        None,
+        Some(dir.join("data")),
+        Some(dir.join("config/settings.json")),
+    )
+}
+
+fn book(path: &Path) -> Comic {
+    fs::create_dir_all(path).expect("test fixture");
+    for n in 1..=4 {
+        fs::write(path.join(format!("{n}.png")), []).expect("test fixture");
+    }
+    Comic::open(path).expect("test fixture")
+}
+
+#[test]
+fn second_opt_in_preserves_first_windows_library() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let root = dir.path();
+    let ctx = egui::Context::default();
+    let (mut first, mut second) = (window(root, &ctx), window(root, &ctx));
+    let path = root.join("shelf");
+    fs::create_dir(&path).expect("test fixture");
+    first.select_path(&ctx, Pick::Library, path.clone());
+    finish_library_scan(&ctx, &mut first);
+    first.toggle_remember(true);
+    let saved = || {
+        state::load::<LibraryIndex>(&root.join("data/library.json"))
+            .expect("test fixture")
+            .roots
+    };
+    assert!(saved().contains(&path));
+    second.toggle_remember(true);
+    assert!(saved().contains(&path), "previously saved folder lost");
+}
+
+#[test]
+fn second_opt_in_preserves_first_windows_progress() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let root = dir.path();
+    let ctx = egui::Context::default();
+    let (mut first, mut second) = (window(root, &ctx), window(root, &ctx));
+    let path = root.join("book");
+    first.show_comic(book(&path));
+    first.set_page(2);
+    first.toggle_progress(true).expect("test fixture");
+    let saved = || {
+        state::load::<ReadingProgress>(&root.join("data/progress.json"))
+            .expect("test fixture")
+            .pages
+    };
+    assert_eq!(saved().get(&path), Some(&2));
+    assert!(matches!(
+        second.toggle_progress(true),
+        Err(Error::PreferencesChanged)
+    ));
+    assert_eq!(saved().get(&path), Some(&2));
+}
+
+#[test]
+fn non_utf8_title_does_not_block_valid_progress() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let root = dir.path();
+    let ctx = egui::Context::default();
+    let mut app = window(root, &ctx);
+    app.toggle_progress(true).expect("test fixture");
+    let unusual = root.join(std::ffi::OsString::from_vec(vec![b'A', 0xff]));
+    let normal = root.join("normal");
+    app.show_comic(book(&unusual));
+    app.set_page(1);
+    app.flush_progress().expect("save valid paths");
+    app.show_comic(book(&normal));
+    app.set_page(2);
+    app.flush_progress().expect("save valid paths");
+    let saved =
+        state::load::<ReadingProgress>(&root.join("data/progress.json")).expect("test fixture");
+    assert_eq!(saved.pages.get(&normal), Some(&2));
+    assert_eq!(saved.pages.len(), 1);
+    assert_eq!(app.last_page(&unusual), Some(1));
+}
+
+#[test]
+fn holding_escape_only_reveals_bars_in_benchmark() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    app.benchmark.compare();
+    app.hidden_bars = HiddenBars::ALL;
+    for repeat in [false, true] {
+        let events = vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| app.shortcuts(ui.ctx()),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.hidden_bars, HiddenBars::default());
+        assert!(app.benchmark.is_comparing(), "repeated key left comparison");
+    }
+}
+
+#[test]
+fn background_comic_keeps_progress_while_benchmark_changes_media_filter() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let root = dir.path();
+    let path = root.join("mixed");
+    fs::create_dir(&path).expect("test fixture");
+    fs::write(path.join("2.mp4"), []).expect("test fixture");
+    let ctx = egui::Context::default();
+    let mut app = window(root, &ctx);
+    app.set_library_view(&ctx, false);
+    app.show_comic(book(&path));
+    app.set_page(4);
+    app.toggle_progress(true).expect("test fixture");
+    assert_eq!(app.last_page(&path), Some(3));
+    app.benchmark.compare();
+    app.set_skip_unsupported_media(true).expect("test fixture");
+    app.flush_progress().expect("test fixture");
+    let saved =
+        state::load::<ReadingProgress>(&root.join("data/progress.json")).expect("test fixture");
+    assert_eq!(saved.pages.get(&path), Some(&3));
+}
+
+#[test]
+fn page_turns_source_mapping_spreads_and_edges() {
+    let root = tempfile::tempdir().expect("temporary profile");
+    for n in 0..=8 {
+        let name = if [1, 3, 4, 7].contains(&n) {
+            format!("{n}.png")
+        } else {
+            format!("{n}.mp4")
+        };
+        fs::write(root.path().join(name), []).expect("test fixture");
+    }
+    let mut comic = Comic::open(root.path()).expect("test fixture");
+    for skip in [false, true] {
+        comic.set_skip_unsupported_media(skip);
+        let count = comic.page_count();
+        for double in [false, true] {
+            let mut pos = Position { page: 0, double };
+            let mut seen = vec![];
+            loop {
+                let visible = pos.pages(count);
+                for &i in &visible {
+                    assert!(i < count);
+                    assert_eq!(comic.index_for_source_page(comic.source_page(i)), i);
+                    let saved = comic.saved_page(i);
+                    assert_eq!(comic.saved_page(comic.index_for_saved_page(saved)), saved);
+                }
+                seen.extend(visible);
+                let prev = pos;
+                pos.next(count);
+                if pos.page == prev.page {
+                    break;
+                }
+                let mut back = pos;
+                back.previous(count);
+                assert_eq!(back.page, prev.page);
+            }
+            assert_eq!(seen, (0..count).collect::<Vec<usize>>());
+        }
+    }
+}
+
+#[test]
+fn late_page_error_cannot_poison_new_open() {
+    let root = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let mut app = window(root.path(), &ctx);
+    let (tx, rx) = mpsc::channel();
+    app.pages = Some(PageJob {
+        generation: app.generation,
+        index: 2,
+        target: RasterTarget::Fit([100; 2]),
+        mode: app.cache_mode(),
+        job: Job(rx),
+    });
+    let new = root.path().join("new");
+    drop(book(&new));
+    app.open(&ctx, OpenSource::Selected(new));
+    tx.send(Err(Error::DecoderReply)).expect("test fixture");
+    app.poll_page(&ctx, PAGE_CACHE_BYTES);
+    assert!(app.page_failure.is_none() && app.textures.is_empty());
+    app.open
+        .take()
+        .expect("open job")
+        .0
+        .recv_timeout(Duration::from_secs(5))
+        .expect("opening completed")
+        .1
+        .expect("new comic");
+}
+
+#[test]
+fn navigation_between_nonempty_pages() {
+    for count in (1..=101).chain([999, 1000, 9999, 10000]) {
+        for double in [false, true] {
+            let mut p = Position { page: 0, double };
+            let mut seen = Vec::new();
+            loop {
+                let start = p.page;
+                let pages = p.pages(count);
+                assert!(!pages.is_empty() && pages.iter().all(|&x| x < count));
+                for &page in &pages {
+                    let mut q = p;
+                    q.set(page, count);
+                    assert_eq!(q.page, p.page);
+                }
+                seen.extend(pages);
+                p.next(count);
+                if start == p.page {
+                    break;
+                }
+                let mut q = p;
+                q.previous(count);
+                assert_eq!(q.page, start);
+            }
+            assert_eq!(seen, (0..count).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn completed_progress_write_cannot_restore_data_after_clear() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let root = dir.path();
+    let ctx = egui::Context::default();
+    let mut app = window(root, &ctx);
+    app.show_comic(book(&root.join("book")));
+    app.toggle_progress(true).expect("enable saves");
+    app.set_page(2);
+    app.progress_due = Some(Instant::now());
+    app.poll_progress(&ctx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let path = root.join("data/progress.json");
+    while state::load::<ReadingProgress>(&path)
+        .expect("read progress")
+        .pages
+        .get(&root.join("book"))
+        != Some(&2)
+    {
+        assert!(Instant::now() < deadline, "waiting for write");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(app.progress_write.is_some());
+    app.clear_saved().expect("clear data");
+    app.flush_progress().expect("handle late reply");
+    assert!(!path.exists());
+    assert!(app.progress.is_none());
+    assert!(app.pending_progress.is_empty());
+}
+
+#[test]
+fn non_utf8_roots_stay_in_session_and_do_not_block_valid_updates() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    let unusual = dir.path().join(std::ffi::OsString::from_vec(vec![0xff]));
+    let normal = dir.path().join("comics");
+    app.roots = vec![unusual.clone(), normal.clone()];
+    app.toggle_remember(true);
+    assert!(app.remember);
+    assert_eq!(app.roots.len(), 2);
+    assert_eq!(app.index.roots, [normal]);
+    assert!(matches!(
+        app.set_startup_folder(Some(unusual.clone())),
+        Err(Error::PathEncoding)
+    ));
+    app.roots.pop();
+    app.update_index().expect("save changes");
+    assert!(app.index.roots.is_empty());
+    app.show_comic(book(&unusual));
+    app.set_page(1);
+    app.toggle_progress(true)
+        .expect("enable with a session-only path");
+    assert_eq!(app.last_page(&unusual), Some(1));
+    assert!(
+        app.progress
+            .as_ref()
+            .expect("active store")
+            .pages
+            .is_empty()
+    );
+}
+
+#[test]
+fn stale_opt_out_cannot_erase_replacement_files() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let start = || window(dir.path(), &ctx);
+    let mut app = start();
+    app.toggle_remember(true);
+    app.toggle_progress(true).expect("enable progress");
+    let mut stale = start();
+    app.toggle_remember(false);
+    app.toggle_progress(false).expect("disable progress");
+    app.toggle_remember(true);
+    app.toggle_progress(true).expect("new progress");
+    stale.toggle_remember(false);
+    assert!(matches!(
+        stale.toggle_progress(false),
+        Err(Error::PreferencesChanged)
+    ));
+    let fresh = start();
+    assert!(fresh.remember);
+    assert_eq!(fresh.index.revision, app.index.revision);
+    assert_eq!(
+        fresh.progress.expect("saved progress").revision,
+        app.progress.expect("active progress").revision
+    );
+}
+
+#[test]
+fn changes_in_library_keep_the_hidden_readers_page_mapping() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let path = dir.path().join("mixed");
+    fs::create_dir(&path).expect("comic directory");
+    fs::write(path.join("2.mp4"), []).expect("video placeholder");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    app.set_library_view(&ctx, false);
+    app.show_comic(book(&path));
+    app.set_page(3);
+    app.set_library_view(&ctx, true);
+    app.set_skip_unsupported_media(true).expect("change filter");
+    assert_eq!(app.last_page(&path), Some(2));
+    app.set_library_view(&ctx, false);
+    app.step(true);
+    assert_eq!(app.last_page(&path), Some(3));
+    app.show_comic(book(&path));
+    assert_eq!(app.jump, 5);
+    assert_eq!(app.position.page, 3);
+}
+
+#[test]
+fn erasing_a_folder_filters_queued_and_in_flight_writes_and_preserves_shared_titles() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    let shelf = dir.path().join("shelf");
+    let nested = shelf.join("kept");
+    let archived = dir.path().join("shelf-archive");
+    let deleted = shelf.join("issue.cbz");
+    let shared = nested.join("issue.cbz");
+    let sibling = archived.join("issue.cbz");
+    app.roots = vec![shelf.clone(), nested.clone(), archived.clone()];
+    app.toggle_remember(true);
+    app.toggle_progress(true).expect("enable progress");
+    app.session_positions.extend([
+        (deleted.clone(), 1),
+        (shared.clone(), 2),
+        (sibling.clone(), 3),
+    ]);
+    app.pending_progress = app.session_positions.clone();
+    app.progress_due = Some(Instant::now());
+    app.poll_progress(&ctx);
+    assert!(app.progress_write.is_some());
+    app.pending_progress.insert(deleted.clone(), 4);
+    app.pending_progress.insert(shared.clone(), 5);
+    app.progress_due = Some(Instant::now());
+    app.erase_folder_positions(&shelf).expect("erase history");
+    app.forget_folder(&ctx, &shelf);
+    assert!(app.progress_write.is_none());
+    assert_eq!(app.last_page(&deleted), None);
+    assert_eq!(app.last_page(&shared), Some(5));
+    assert_eq!(app.last_page(&sibling), Some(3));
+    app.flush_progress().expect("save other edits");
+    let saved = state::load::<ReadingProgress>(&dir.path().join("data/progress.json"))
+        .expect("progress after deletion");
+    assert_eq!(saved.pages, BTreeMap::from([(shared, 5), (sibling, 3)]));
+    assert_eq!(app.index.roots, [nested, archived]);
+}
+
+#[test]
+fn older_windows_cannot_restore_erased_positions_or_erase_newer_data() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let start = || window(dir.path(), &ctx);
+    let mut first = start();
+    let shelf = dir.path().join("library");
+    let title = shelf.join("issue");
+    first.roots.push(shelf.clone());
+    first.toggle_progress(true).expect("enable progress");
+    let mut stale = start();
+    let mut writer = start();
+    writer.show_comic(book(&title));
+    writer.set_page(1);
+    first
+        .erase_folder_positions(&shelf)
+        .expect("erase including queued history");
+    writer
+        .flush_progress()
+        .expect("drop edits from older revision");
+    assert_eq!(start().last_page(&title), None);
+    first.show_comic(book(&title));
+    first.set_page(2);
+    first.flush_progress().expect("save a new reading position");
+    stale.roots.push(shelf.clone());
+    assert!(matches!(
+        stale.erase_folder_positions(&shelf),
+        Err(Error::PreferencesChanged)
+    ));
+    assert_eq!(start().last_page(&title), Some(2));
+}
+
+#[test]
+fn session_erasure_never_creates_files_and_plain_forget_keeps_history() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    let root = dir.path().join("images");
+    app.roots.push(root.clone());
+    app.session_positions.insert(root.clone(), 2);
+    app.forget_folder(&ctx, &root);
+    assert_eq!(app.last_page(&root), Some(2));
+    app.roots.push(root.clone());
+    app.erase_folder_positions(&root).expect("session erasure");
+    app.forget_folder(&ctx, &root);
+    assert_eq!(app.last_page(&root), None);
+    assert!(!dir.path().join("data").exists());
+    assert!(!dir.path().join("config").exists());
+    app.toggle_progress(true).expect("enable progress");
+    app.show_comic(book(&root));
+    app.set_page(3);
+    app.roots.push(root.clone());
+    app.forget_folder(&ctx, &root);
+    app.flush_progress().expect("save position");
+    assert_eq!(window(dir.path(), &ctx).last_page(&root), Some(3));
+}
+
+#[test]
+fn stale_folder_list_cannot_erase_positions_in_newly_added_subfolder() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    let shelf = dir.path().join("shelf");
+    let nested = shelf.join("nested");
+    let title = nested.join("title");
+    app.show_comic(book(&title));
+    app.set_page(2);
+    app.roots.push(shelf.clone());
+    app.toggle_remember(true);
+    app.toggle_progress(true).expect("enable progress");
+    let mut stale = window(dir.path(), &ctx);
+    finish_library_scan(&ctx, &mut stale);
+    app.roots.push(nested);
+    app.update_index().expect("add another root");
+    assert!(matches!(
+        stale.erase_folder_positions(&shelf),
+        Err(Error::PreferencesChanged)
+    ));
+    assert_eq!(stale.last_page(&title), Some(2));
+    let saved = state::load::<ReadingProgress>(&dir.path().join("data/progress.json"))
+        .expect("read saved position");
+    assert_eq!(saved.pages[&title], 2);
+}

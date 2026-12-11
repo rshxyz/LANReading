@@ -51,6 +51,8 @@ pub enum Error {
     State,
     #[error("Saved settings changed in another window.")]
     PreferencesChanged,
+    #[error("Paths with invalid UTF-8 can only be kept for this session.")]
+    PathEncoding,
     #[error(
         "Disk saving is off for the affected data. Cleanup will be retried the next time the app opens."
     )]

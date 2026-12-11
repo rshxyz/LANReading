@@ -5,7 +5,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(super) const COVER_SIDE: u32 = 192;
 const SORTS: [(Sort, &str); 9] = [
     (Sort::Name, "Name A–Z"),
     (Sort::NameDescending, "Name Z–A"),

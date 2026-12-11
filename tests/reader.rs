@@ -183,6 +183,30 @@ fn mixed_media_retains_source_page_numbers_in_archives_and_folders() {
 }
 
 #[test]
+fn cover_skips_leading_unsupported_media_and_keeps_its_own_bounds() {
+    let root = tempfile::tempdir().expect("fixture");
+    let folder = root.path().join("images");
+    fs::create_dir(&folder).expect("image folder");
+    let path = root.path().join("mixed.cbz");
+    let page = png(384, 256, [25, 65, 150, 255]);
+    let files: [(&str, &[u8]); 2] = [("1.mp4", b"unsupported"), ("2.png", &page)];
+    archive(&path, &files);
+    for (name, bytes) in files {
+        fs::write(folder.join(name), bytes).expect("write fixture");
+    }
+    for source in [&path, &folder] {
+        let mut comic = open(source).expect("mixed comic");
+        for skip in [false, true] {
+            comic.set_skip_unsupported_media(skip);
+            let cover = comic.read_cover().expect("first supported image");
+            assert_eq!(cover.original, [384, 256]);
+            assert_eq!(cover.pixels.dimensions(), (192, 128));
+            assert_eq!(cover.downsampler, Some(Scaler::Triangle));
+        }
+    }
+}
+
+#[test]
 fn viewport_fits_comic_pages_and_exempts_tall_strips() {
     let root = tempfile::tempdir().expect("create temporary directory");
     let path = root.path().join("mixed.cbz");
@@ -233,6 +257,10 @@ fn viewport_fits_comic_pages_and_exempts_tall_strips() {
     assert_eq!(outputs[4], resize(&page, 24, 32, FilterType::Lanczos3));
     let thumbnail = comic.read_page_fitted(0, [32; 2]).expect("fit thumbnail");
     assert_eq!(thumbnail.pixels, triangle);
+    let cover = comic
+        .read_cover()
+        .expect("read the first supported page as a cover");
+    assert_eq!(cover.original, [60, 80]);
     let preserved = comic
         .read_page_raster(1, viewport)
         .expect("keep strip at native size");
@@ -657,6 +685,7 @@ fn large_images_return_a_bounded_raster_and_leave_the_next_page_readable() {
 
     for source in [&folder, &path] {
         let comic = open(source).expect("open comic");
+        assert!(matches!(comic.read_cover(), Err(Error::LargeImage)));
         let page = comic
             .read_page_fitted(0, [256; 2])
             .expect("decode large page");

@@ -195,7 +195,7 @@ impl FilePicker {
 
     fn location_choices(&self, ui: &mut egui::Ui) -> Option<Action> {
         if self.home.is_none() && self.grants.is_empty() {
-            ui.label("Add a read-only folder in Flatseal, then relaunch LANReading.");
+            ui.label("Share a folder as read-only (:ro) in Flatseal or with flatpak override, then relaunch LANReading.");
             return None;
         }
         let mut action = None;

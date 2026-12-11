@@ -41,7 +41,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 const LARGE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const MIB: u64 = 1024 * 1024;
 const MAX_COMPRESSED_PAGE_BYTES: u64 = 64 * MIB;
-const WORKER_DATA_LIMIT: u64 = 512 * MIB;
+pub(crate) const WORKER_DATA_LIMIT: u64 = 512 * MIB;
 const LARGE_WORKER_DATA_LIMIT: u64 = 2 * 1024 * MIB;
 static LARGE_DECODE: Mutex<()> = Mutex::new(());
 

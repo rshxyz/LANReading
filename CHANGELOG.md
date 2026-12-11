@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.10
+
+- Remove the default Documents grant. Share a comics folder read-only through Flatseal or the Flatpak CLI.
+- Prioritize visible pages and keep cover generation in the regular decoder. Oversized covers get a placeholder.
+- Limit temporary memory during resizing and prevent transparent pixels from tinting visible edges.
+- Offer to erase a folder’s reading positions when forgetting it. Keep the positions of comics shared with other library folders.
+- Protect saved folders and reading positions from stale windows. Keep paths with invalid UTF-8 in memory without blocking other saves.
+- Preserve Reader progress when changing **Skip unsupported media** in another view. Holding Escape in Benchmark Reader reveals hidden bars once.
+
+## 1.0.9
+
+- Support up to 121,500,000 pixels with a separate sandboxed worker for large pages.
+- Use Escape to return to Library after revealing controls or leaving fullscreen.
+- Show unsupported media in orange and restart a mixed-media comic on its next open after changing the skip setting in Reader.
+- Update Serde to 1.0.230.
+
 ## 1.0.7
 
 - Put the read-only folder setup alongside the Flatpak install instructions.

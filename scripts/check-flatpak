@@ -196,19 +196,25 @@ mkdir "$documents_dir" "$host_config"
 printf 'XDG_DOCUMENTS_DIR="%s"\n' "$documents_dir" > "$host_config/user-dirs.dirs"
 cp -- "$fixture" "$documents_dir/comic.cbz"
 cp -- "$fixture" "$home_fixture_dir/comic.cbz"
-XDG_CONFIG_HOME="$host_config" run_session check "$documents_dir/comic.cbz" --unset-env=LD_PRELOAD
 XDG_CONFIG_HOME="$host_config" isolated_flatpak run --die-with-parent --unset-env=LD_PRELOAD --command=sh "$ref" \
     -eu -c '
-        grep -Fqx "XDG_DOCUMENTS_DIR=\"$1\"" "$XDG_CONFIG_HOME/user-dirs.dirs"
-        test ! -w "$1"
-        test ! -w "$1/comic.cbz"
+        test ! -e "$1/comic.cbz"
         test ! -e "$2"
         test -w "$XDG_CONFIG_HOME"
     ' sh "$documents_dir" "$home_fixture_dir/comic.cbz"
-printf 'The configured Documents folder is read-only and other Home files are hidden by default.\n'
-XDG_CONFIG_HOME="$host_config" run_session check "$fixture" --unset-env=LD_PRELOAD \
-    --nofilesystem=xdg-documents "${read_mount[@]}"
-printf 'A specific read-only folder grant works with the Documents grant removed.\n'
+printf 'Documents and other Home files are hidden by default.\n'
+# Exercise an actual user override in this disposable installation, including relaunch.
+isolated_flatpak override --filesystem="$library:ro" "$app"
+XDG_CONFIG_HOME="$host_config" run_session check "$fixture" --unset-env=LD_PRELOAD
+XDG_CONFIG_HOME="$host_config" isolated_flatpak run --die-with-parent --unset-env=LD_PRELOAD --command=sh "$ref" \
+    -eu -c '
+        test -r "$1"
+        test ! -w "$1"
+        test ! -e "$2/comic.cbz"
+        test ! -e "$3"
+    ' sh "$fixture" "$documents_dir" "$home_fixture_dir/comic.cbz"
+isolated_flatpak override --reset "$app"
+printf 'An explicit read-only folder override works without exposing Documents.\n'
 
 if isolated_flatpak run --die-with-parent "${read_mount[@]}" --unset-env=LD_PRELOAD \
     --command=sh "$ref" -c 'printf test > "$1/write-check"' sh "$library" 2>/dev/null; then

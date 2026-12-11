@@ -43,26 +43,39 @@ impl Scaler {
         height: u32,
         large: bool,
     ) -> RgbaImage {
-        if large {
-            let (support, kernel): (f32, fn(f32) -> f32) = match self {
-                Self::Triangle => (1.0, triangle),
-                Self::Hermite => (1.0, hermite),
-                Self::Mitchell => (2.0, mitchell),
-                Self::CatmullRom => (2.0, catmull_rom),
-                Self::Lanczos3 => (3.0, lanczos3),
-            };
-            return resize_cubic(image, width, height, support, kernel);
-        }
         use imageops::FilterType;
-        let filter = match self {
-            Self::Triangle => FilterType::Triangle,
-            Self::CatmullRom => FilterType::CatmullRom,
-            Self::Lanczos3 => FilterType::Lanczos3,
-            Self::Hermite => return resize_cubic(image, width, height, 1.0, hermite),
-            Self::Mitchell => return resize_cubic(image, width, height, 2.0, mitchell),
+        let (support, kernel, filter): (f32, fn(f32) -> f32, _) = match self {
+            Self::Triangle => (1.0, triangle, FilterType::Triangle),
+            Self::CatmullRom => (2.0, catmull_rom, FilterType::CatmullRom),
+            Self::Lanczos3 => (3.0, lanczos3, FilterType::Lanczos3),
+            Self::Hermite => return resize_rows(image, width, height, 1.0, hermite),
+            Self::Mitchell => return resize_rows(image, width, height, 2.0, mitchell),
         };
-        imageops::resize(image, width, height, filter)
+        // imageops expects premultiplied alpha. The row resizer weights color by alpha itself.
+        if large
+            || exceeds_resize_budget(image.dimensions(), (width, height))
+            || image
+                .as_raw()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] != 255)
+        {
+            resize_rows(image, width, height, support, kernel)
+        } else {
+            imageops::resize(image, width, height, filter)
+        }
     }
+}
+
+// imageops first resizes vertically into a full RGBA32F intermediate. Reserve
+// half the regular worker limit for the archive, allocator and other live data.
+fn exceeds_resize_budget(source: (u32, u32), output: (u32, u32)) -> bool {
+    let bytes = |w, h, stride| (u64::from(w) * u64::from(h)).saturating_mul(stride);
+    bytes(source.0, source.1, 4)
+        .saturating_add(bytes(source.0, output.1, 16))
+        .saturating_add(bytes(output.0, output.1, 4))
+        > crate::decoder::WORKER_DATA_LIMIT / 2
 }
 
 fn triangle(x: f32) -> f32 {
@@ -140,7 +153,7 @@ fn axis_weights(source: u32, dest: u32, support: f32, kernel: fn(f32) -> f32) ->
         .collect()
 }
 
-fn resize_cubic(
+fn resize_rows(
     image: &RgbaImage,
     width: u32,
     height: u32,
@@ -188,6 +201,26 @@ fn resize_cubic(
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn large_intermediate_uses_rows_even_in_the_regular_worker() {
+        assert!(!exceeds_resize_budget((8192, 4096), (1920, 960)));
+        assert!(exceeds_resize_budget((8192, 4096), (7200, 3600)));
+        assert!(exceeds_resize_budget((4096, 8192), (3600, 7200)));
+        assert!(exceeds_resize_budget((u32::MAX, u32::MAX), (1, 1)));
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_tint_visible_edges() {
+        let mut page = RgbaImage::from_pixel(2, 1, Rgba([0, 255, 0, 0]));
+        page.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        for scaler in Scaler::ALL {
+            for large in [false, true] {
+                let pixel = scaler.resize(&page, 1, 1, large);
+                assert_eq!(pixel.get_pixel(0, 0).0, [255, 0, 0, 128], "{scaler:?}");
+            }
+        }
+    }
 
     #[test]
     fn cubic_filters_preserve_a_flat_color_and_alpha_at_the_edges() {

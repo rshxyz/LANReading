@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+tag="v$version"
+if [[ $# != 1 || $1 != "$tag" ]]; then
+    printf 'Usage: scripts/push-release-tag %s\n' "$tag" >&2
+    exit 2
+fi
+if [[ $(git symbolic-ref --quiet --short HEAD) != main || -n $(git status --porcelain) ]]; then
+    printf 'Push a release tag from a clean main checkout.\n' >&2
+    exit 1
+fi
+
+revision=$(git rev-parse HEAD)
+local_tag=$(git rev-parse --quiet --verify "refs/tags/$tag^{commit}" || true)
+if [[ -n $local_tag && $local_tag != "$revision" ]]; then
+    printf 'The local tag %s already points to another commit.\n' "$tag" >&2
+    exit 1
+fi
+remote_main=$(git ls-remote --exit-code origin refs/heads/main)
+if [[ ${remote_main%%$'\t'*} != "$revision" ]]; then
+    printf 'Push this commit to origin/main before checking it for release.\n' >&2
+    exit 1
+fi
+run=$(gh run list --repo "$(git remote get-url origin)" \
+    --workflow flatpak.yml --branch main --event push --commit "$revision" \
+    --limit 1 --json status,conclusion --jq '.[0] | select(.status == "completed" and .conclusion == "success")')
+if [[ -z $run ]]; then
+    printf 'Wait for Verify Flatpak to pass on origin/main at %s.\n' "$revision" >&2
+    exit 1
+fi
+
+scripts/check-dependencies
+if [[ $(git rev-parse HEAD) != "$revision" || -n $(git status --porcelain) ]]; then
+    printf 'The checkout changed during release verification.\n' >&2
+    exit 1
+fi
+git push origin "$revision:refs/tags/$tag"
+git fetch origin "refs/tags/$tag:refs/tags/$tag"

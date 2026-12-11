@@ -45,23 +45,23 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 Download the x86-64 Flatpak and run the commands with your downloaded filename. LANReading uses Freedesktop 26.08 and requires Wayland, Vulkan, Landlock ABI 6 or newer, and seccomp. [GitHub Releases](https://github.com/rshxyz/LANReading/releases)
 
 ```sh
-flatpak install --user --bundle --or-update ./LANReading-1.0.9-x86_64.flatpak
-flatpak run org.local.LANReading//stable
+flatpak install --user --bundle --or-update ./LANReading-1.0.10-x86_64.flatpak
 ```
 
-Your Documents folder is available read-only by default. In LANReading, click **Add library folder**, choose a folder under **Locations**, then click **Add this folder**.
+### Share a comics folder
 
-### Limit access to your comics folder
+The Flatpak requests no access to Documents or other library folders by default. Share a comics folder read-only before opening it.
 
-In Flatseal, open **LANReading → Filesystem**. Turn off Documents access and add the full path to your comics folder under **Other files**, ending it with `:ro`.
-
-Or run this command with your comics folder in place of `$HOME/Comics`.
+- **Flatseal** — Select **LANReading → Filesystem → Other files**. Add the full path to your comics folder ending in `:ro`. Turn off any broader grants you previously added.
+- **Terminal** — Replace `$HOME/Comics` with your comics folder and run the command below.
 
 ```sh
-flatpak override --user --nofilesystem=xdg-documents --filesystem="$HOME/Comics:ro" org.local.LANReading
+flatpak override --user --filesystem="$HOME/Comics:ro" org.local.LANReading
 ```
 
-Restart LANReading. The folder will appear under **Locations**.
+Restart LANReading and choose **Add library folder → Locations**. Select the folder and click **Add this folder**. To launch from a terminal, run `flatpak run org.local.LANReading//stable`.
+
+Existing Flatpak overrides survive updates. If you previously granted Documents access yourself, remove that grant in Flatseal or run `flatpak override --user --nofilesystem=xdg-documents org.local.LANReading`.
 
 ## Session controls and launch options
 
@@ -97,12 +97,12 @@ Settings are saved as you change them.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Enable thumbnail view | Off | Adds a cover grid and preloads covers in Library and Reader. |
+| Enable thumbnail view | Off | Adds a cover grid. Visible pages take priority over loading covers. Covers above 33,554,432 pixels show a placeholder. You can still open the comic. |
 | Save library folders to disk | Off | Keeps your library folders and lets you choose a startup folder. |
 | Save reading positions to disk | Off | Resumes reading across launches. |
 | Show full file path in Reader | Off | Shows the full path in the filename bar. Comic errors always show the affected path in the reader. |
 | Load pages at source file resolution | Off | Keeps source dimensions up to the graphics limit. |
-| Skip unsupported media | Off | Skips unsupported images and videos while keeping the original page numbers. With skipping off, unsupported pages show an orange warning. Changing this setting restarts the open mixed-media comic at its first supported page on its next open. |
+| Skip unsupported media | Off | Skips unsupported images and videos while keeping the original page numbers. With skipping off, unsupported pages show an orange warning. Changing this in Reader restarts the current mixed-media comic on its next open. Changing it in Library or Benchmark keeps your reading position. |
 | Hide navigation bar in Reader | Off | Hides the navigation bar in Reader. |
 | Hide Reader controls | Off | Hides the controls above the page. |
 | Hide filename bar | Off | Hides the filename and page details. |
@@ -130,7 +130,9 @@ The Flatpak stores local app data under `~/.var/app/org.local.LANReading/`.
 | Saved library folders | `data/lanreading/library.json` |
 | Saved comic paths and page numbers | `data/lanreading/progress.json` |
 
-Saving folders and positions is opt-in. Turning off a save option removes its file. **Clear saved data** removes both files, resets privacy and the startup folder, and switches the library to List. **Forget** removes a folder from the library and its saved list.
+Saving folders and positions is opt-in. Turning off a save option removes its file. **Clear saved data** removes both files, resets privacy and the startup folder, and switches the library to List. Paths that cannot be saved as UTF-8 stay in memory.
+
+In **Folders → Forget…**, choose **Forget folder** to keep reading positions or **Forget and erase positions** to remove them from this session and saved history. Comics covered by another library folder keep their positions. Either choice leaves files and Flatpak permissions alone. Reopen any other LANReading windows after erasing history to use the updated saved data.
 
 Pages, thumbnails, and comparisons stay in memory. LANReading creates no log files.
 
@@ -169,9 +171,9 @@ omitted when empty.
 
 ## Security review
 
-- Flatpak grants Wayland, graphics devices, and read-only Documents access. LANReading requires read-only mounts for comics and libraries. The in-app picker uses existing grants, and saved library roots reopen without following symlinks.
+- The bundle requests Wayland and graphics devices. You choose which folders to share. LANReading requires read-only mounts for comics and libraries. The in-app picker uses existing grants, and saved library roots reopen without following symlinks.
 - Decoder workers accept read-only regular files and require Landlock ABI 6 and seccomp. Seccomp rejects `PROT_EXEC` in `mmap` and `mprotect` after decoder startup. The encoded page and its ZIP-compressed entry each have a 64 MiB limit. Images can be up to 32,768 pixels per side and 121,500,000 pixels total, including 9,000 × 13,500 px in either orientation. The renderer receives images up to 8,192 pixels per side, within the graphics limit. Both the app and workers disable core dumps.
-- The regular worker uses a 512 MiB Linux data limit and a 256 MiB best-effort image-library budget. Pages above 33,554,432 pixels use a temporary worker with a 2 GiB Linux data limit and a 1 GiB best-effort image-library budget. Each app instance dispatches one large page at a time. This worker downsamples large pages row by row when needed.
+- The regular worker uses a 512 MiB Linux data limit and a 256 MiB best-effort image-library budget. Pages above 33,554,432 pixels use a temporary worker with a 2 GiB Linux data limit and a 1 GiB best-effort image-library budget. Each app instance dispatches one large page at a time. Resizing uses a row at a time for large pages, transparent images and memory-intensive resizes. The decoder still reads the full source image into memory.
 - Optional saves use private files and atomic writes. A settings lock and per-file revisions guard against stale writes from other windows. The decoder uses the allocator configured through `LD_PRELOAD` when present.
 - Archive pages decode in memory. The Flatpak has no network permission. The Linux AT-SPI screen-reader integration was removed.
 
@@ -203,7 +205,7 @@ The main process sends read-only file descriptors over a local Unix socket. The 
 
 ## Developer launch options
 
-wgpu renders the egui interface with Vulkan. The CPU decodes and downsamples pages. The Flatpak disables Mesa’s shader disk cache. Library and Benchmark Library share an in-memory cache of up to 300 covers. Preloading continues while the window is covered.
+wgpu renders the egui interface with Vulkan. The CPU decodes and downsamples pages. The Flatpak disables Mesa’s shader disk cache. Library and Benchmark Library share an in-memory cache of up to 300 covers. Preloading continues while the window is covered. Cover requests use only the regular worker and return images up to 192 pixels per side. When a visible page needs decoding, a cover already in progress can finish before the batch pauses.
 
 | Option | Action |
 | --- | --- |
@@ -233,7 +235,11 @@ Run `scripts/check-flatpak BUNDLE` to verify permissions, the decoder, and a fre
 
 ### Prepare a GitHub release
 
-The **Verify Flatpak** workflow builds and tests the Stable bundle from a clean checkout. Tag and manual runs save a downloadable artifact. To build locally, run `scripts/build-flatpak --release` from the release commit on a host that supports Flatpak’s sandboxed icon validator.
+The **Verify Flatpak** workflow builds and tests the Stable bundle from a clean checkout. Pushes to `main`, tags and manual runs save a downloadable artifact.
+
+Push the release commit to `main` and wait for **Verify Flatpak** to pass. From a clean checkout of that commit, run `scripts/push-release-tag vX.Y.Z` with the version in `Cargo.toml`. The script checks the commit and workflow result, then reruns the dependency checks before pushing the tag. Use the artifact from the successful tag run for the release.
+
+To build locally, run `scripts/build-flatpak --release` from the release commit on a host that supports Flatpak’s sandboxed icon validator.
 
 The output is in `dist/release-<commit>-<arch>/`. Run `sha256sum --check SHA256SUMS` there and use `scripts/check-flatpak BUNDLE --desktop` on Secureblue. Attach the bundle, checksums, compiler version, build information, and crate inventory to the matching GitHub release tag.
 

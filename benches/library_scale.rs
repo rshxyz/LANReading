@@ -17,8 +17,7 @@ const SIZES: [usize; 7] = [100, 500, 1_000, 1_500, 2_000, 2_500, 3_000];
 const CATEGORIES: [&str; 3] = ["Manga", "Comics", "Webtoons"];
 const REPEATS: usize = 15;
 const IMAGE_TRIALS: usize = 24;
-const COVER_BATCH: usize = 12;
-const COVER_SIDE: u32 = 192;
+const VISIBLE_COVERS: usize = 12;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -266,7 +265,7 @@ fn benchmark_size(
                     path,
                     Path::new(env!("CARGO_BIN_EXE_lanreading-decoder")),
                 )?
-                .read_page_fitted(0, [COVER_SIDE; 2])?,
+                .read_cover()?,
             )
         })?;
     }
@@ -284,16 +283,16 @@ fn benchmark_size(
         .print();
     }
 
-    // Measure a viewport of covers using the same render size as the library.
+    // Measure a viewport of covers using the library’s regular-worker-only path.
     measure(count, "generate_twelve_visible_covers", 3, None, |trial| {
-        for index in 0..COVER_BATCH {
-            let path = &paths[(trial * COVER_BATCH + index) % count];
+        for index in 0..VISIBLE_COVERS {
+            let path = &paths[(trial * VISIBLE_COVERS + index) % count];
             black_box(
                 Comic::open_with_decoder(
                     path,
                     Path::new(env!("CARGO_BIN_EXE_lanreading-decoder")),
                 )?
-                .read_page_fitted(0, [COVER_SIDE; 2])?,
+                .read_cover()?,
             );
         }
         Ok(())

@@ -111,7 +111,7 @@ scripts/sdk-cargo metadata "${cargo_options[@]}" --format-version 1 \
     --filter-platform "$arch-unknown-linux-gnu" \
     | python3 scripts/package-licenses.py "$staging/dependencies.txt" \
         "$staging/app/files/share/licenses/lanreading/third-party"
-flatpak build-finish --no-inherit-permissions --socket=wayland --device=dri --filesystem=xdg-documents:ro \
+flatpak build-finish --no-inherit-permissions --socket=wayland --device=dri \
     --env=MESA_SHADER_CACHE_DISABLE=true \
     --command=lanreading "$staging/app"
 "$project/scripts/check-flatpak-permissions" "$app" < "$staging/app/metadata"

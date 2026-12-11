@@ -6,7 +6,7 @@ use lanreading::{
 };
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -153,7 +153,7 @@ impl ReaderApp {
         self.progress_due = None;
     }
 
-    pub(super) fn flush_progress(&mut self) -> Result<()> {
+    fn finish_active_write(&mut self) {
         if let Some(write) = self.progress_write.take() {
             let result = write
                 .job
@@ -161,12 +161,73 @@ impl ReaderApp {
                 .recv()
                 .map_err(|_| Error::Worker)
                 .and_then(|result| result);
-            // Retry once on exit if there are restored edits or a newer page to save.
+            // Failed edits return to the queue unless superseded by newer ones.
             self.finish_progress_write(write.revision, &write.edits, result)
                 .ok();
         }
+    }
+
+    pub(super) fn flush_progress(&mut self) -> Result<()> {
+        self.finish_active_write();
         if self.progress_due.is_some() {
             self.save_progress()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn erase_folder_positions(&mut self, root: &Path) -> Result<()> {
+        // A writer can be waiting for the settings lock. Join it before locking.
+        self.finish_active_write();
+        let keep = |path: &PathBuf, _: &mut usize| {
+            !path.starts_with(root)
+                || self
+                    .roots
+                    .iter()
+                    .any(|other| other != root && path.starts_with(other))
+        };
+        let locked = self
+            .settings_path
+            .as_deref()
+            .map(|path| state::lock_settings(path, false))
+            .transpose()?
+            .flatten();
+        let settings: Settings = match &locked {
+            Some(lock) => lock.load()?.unwrap_or_default(),
+            None => Settings::default(),
+        };
+        // Avoid erasing history with an out-of-date list of overlapping roots.
+        if settings.privacy.library_is_saved() != self.remember
+            || (self.remember
+                && !state::load_optional::<lanreading::state::LibraryIndex>(
+                    &self.data_path(SavedData::Library.filename())?,
+                )?
+                .is_some_and(|index| index.revision == self.index.revision))
+            || settings.privacy.progress_is_saved() != self.progress.is_some()
+        {
+            return Err(Error::PreferencesChanged);
+        }
+        if let Some(progress) = &self.progress {
+            // Rotate the revision even for an empty file. Older windows may
+            // still have edits queued for comics in this folder.
+            let revision = state::revision()?;
+            let data = self.data_path(SavedData::Progress.filename())?;
+            let updated = state::update(&data, false, |saved: &mut Option<ReadingProgress>| {
+                let Some(current) = saved.as_mut().filter(|p| p.revision == progress.revision)
+                else {
+                    return false;
+                };
+                current.pages.retain(keep);
+                current.revision = revision;
+                true
+            })?
+            .filter(|p| p.revision == revision)
+            .ok_or(Error::PreferencesChanged)?;
+            self.progress = Some(updated);
+        }
+        self.session_positions.retain(keep);
+        self.pending_progress.retain(keep);
+        if self.pending_progress.is_empty() {
+            self.progress_due = None;
         }
         Ok(())
     }

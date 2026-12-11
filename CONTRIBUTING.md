@@ -16,7 +16,8 @@ checks. Exercise the file picker, comic decoding, and navigation on Secureblue.
 ## Library benchmarks
 
 Put representative archives named `manga.cbz`, `comic.cbz`, and `webtoon.cbz`
-in a writable directory inside `target/`.
+in a writable directory inside `target/`. Use covers of at most 33,554,432 pixels
+so every case measures a rendered cover.
 
 ```sh
 scripts/sdk-cargo bench --offline --locked --bench library_scale -- \
