@@ -1143,6 +1143,7 @@ fn a_decoder_failure_pauses_preload_until_the_page_is_retried() {
     tx.send(Err(Error::DecoderReply))
         .expect("simulate decoder loss");
     app.pages = Some(PageJob {
+        cancel: Default::default(),
         generation: app.generation,
         index: 1,
         target: RasterTarget::Fit([200, 200]),
@@ -1752,6 +1753,7 @@ fn reader_aligns_single_pages_and_spreads_on_fractional_displays() {
         app.position.page = 1;
         let (_pending, rx) = std::sync::mpsc::channel();
         app.pages = Some(PageJob {
+            cancel: Default::default(),
             generation: app.generation,
             index: 0,
             mode: app.cache_mode(),
@@ -1888,6 +1890,7 @@ fn preload_evicts_farther_pages_and_keeps_visible_pages_at_the_limit() {
         }))
         .expect("send decoded image");
         app.pages = Some(PageJob {
+            cancel: Default::default(),
             generation: app.generation,
             index,
             mode: app.cache_mode(),

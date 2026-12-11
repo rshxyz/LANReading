@@ -14,7 +14,7 @@ reopen without following symlinks.
 The mount policy also rejects document portal paths
 with per-item read-only access.
 
-See [Share a comics folder](README.md#share-a-comics-folder) to grant
+See [Install the Flatpak](README.md#install-the-flatpak) to grant
 access to specific read-only library folders.
 
 On GitHub, use the project's **Security → Report a vulnerability** form to

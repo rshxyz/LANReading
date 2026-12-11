@@ -11,6 +11,7 @@ impl ReaderApp {
 
     pub(super) fn open(&mut self, ctx: &egui::Context, source: OpenSource) {
         self.stop_cover_batch();
+        self.cancel_large_page();
         self.generation = self.generation.wrapping_add(1);
         self.comic = None;
         self.open_source = Some(source.clone());
@@ -18,6 +19,7 @@ impl ReaderApp {
         self.page_failure = None;
         self.retry_page = None;
         self.textures.clear();
+        self.deferred_pages.clear();
         self.plan = PagePlan::default();
         self.preload_blocked = None;
         self.scroll_page_turn.pending = None;
@@ -116,6 +118,9 @@ impl ReaderApp {
     }
 
     pub(super) fn set_library_view(&mut self, ctx: &egui::Context, show: bool) {
+        if show {
+            self.cancel_large_page();
+        }
         let leaving_benchmark = self.benchmark.is_open();
         if leaving_benchmark {
             self.benchmark.deactivate();
@@ -142,6 +147,7 @@ impl ReaderApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
         self.scroll_page_turn.pending = None;
+        self.cancel_large_page();
         self.benchmark.browse();
         ctx.request_repaint();
     }

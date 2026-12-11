@@ -5,7 +5,7 @@ use image::{
 use lanreading::{
     APP_ID, Error,
     comic::{Comic, MAX_ARCHIVE_ENTRIES, MAX_PAGE_BYTES, RasterTarget, Scaler},
-    decoder::DecoderLimit,
+    decoder::{DecoderLimit, LargePageCancel},
     library::{Sort, browse_directory, scan, sort},
     reading::Position,
     state::{self, LibraryIndex, ReadingProgress},
@@ -686,9 +686,28 @@ fn large_images_return_a_bounded_raster_and_leave_the_next_page_readable() {
     for source in [&folder, &path] {
         let comic = open(source).expect("open comic");
         assert!(matches!(comic.read_cover(), Err(Error::LargeImage)));
+        let target = RasterTarget::Viewport {
+            bounds: [1920, 1080],
+            max_side: 8192,
+            scaler: Scaler::Lanczos3,
+        };
+        assert!(matches!(
+            comic.preload_page_raster(0, target),
+            Err(Error::LargeImage)
+        ));
+        let cancelled = LargePageCancel::default();
+        cancelled.cancel();
+        assert!(matches!(
+            comic.read_interruptible_page(0, target, &cancelled),
+            Err(Error::LargeImage)
+        ));
+        let next = comic
+            .preload_page_raster(1, target)
+            .expect("preload past the deferred page");
+        assert_eq!(next.pixels.dimensions(), (3, 4));
         let page = comic
-            .read_page_fitted(0, [256; 2])
-            .expect("decode large page");
+            .read_interruptible_page(0, RasterTarget::Fit([256; 2]), &LargePageCancel::default())
+            .expect("decode large page after cancellation");
         assert_eq!(page.original, [width, height]);
         assert_eq!(page.pixels.dimensions(), (256, 128));
         assert_eq!(page.downsampler, Some(Scaler::Triangle));

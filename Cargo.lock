@@ -1130,13 +1130,14 @@ dependencies = [
 
 [[package]]
 name = "lanreading"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "eframe",
  "flate2",
  "image",
  "landlock",
  "libc",
+ "png",
  "rawzip",
  "rustix 1.1.6",
  "seccompiler",

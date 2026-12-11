@@ -1,6 +1,6 @@
 [package]
 name = "lanreading"
-version = "1.0.10"
+version = "1.0.11"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
@@ -17,6 +17,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 landlock = "0.4.8"
 libc = "0.2"
+png = "0.18.1"
 rawzip = "0.5.3"
 rustix = { version = "1", features = ["fs", "net", "process", "rand"] }
 seccompiler = "0.5"

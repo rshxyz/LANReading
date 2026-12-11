@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.11
+
+- Preload nearby ordinary pages first, then oversized neighbors. Interrupt a large background decode when another page needs to be shown.
+- Decode large static, noninterlaced PNGs one row at a time to reduce peak memory.
+- Combine the installation and read-only folder setup instructions.
+
 ## 1.0.10
 
 - Remove the default Documents grant. Share a comics folder read-only through Flatseal or the Flatpak CLI.

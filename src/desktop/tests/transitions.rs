@@ -183,6 +183,7 @@ fn late_page_error_cannot_poison_new_open() {
     let mut app = window(root.path(), &ctx);
     let (tx, rx) = mpsc::channel();
     app.pages = Some(PageJob {
+        cancel: Default::default(),
         generation: app.generation,
         index: 2,
         target: RasterTarget::Fit([100; 2]),
@@ -468,4 +469,178 @@ fn stale_folder_list_cannot_erase_positions_in_newly_added_subfolder() {
     let saved = state::load::<ReadingProgress>(&dir.path().join("data/progress.json"))
         .expect("read saved position");
     assert_eq!(saved.pages[&title], 2);
+}
+
+#[test]
+fn deferred_preloads_never_hide_visible_pages_or_block_the_next_preload() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let viewport = Vec2::new(1920.0, 1080.0);
+    for preload in [
+        Preload::Five,
+        Preload::Ten,
+        Preload::Twenty,
+        Preload::EntireComic,
+    ] {
+        let mut app = window(dir.path(), &ctx);
+        app.set_library_view(&ctx, false);
+        app.show_comic(book(&dir.path().join("mixed")));
+        app.preload = preload;
+        // A completed first page lets the queue advance to page 2.
+        app.textures.insert(0, Rendered::Error(Error::Image));
+        app.queue_pages(&ctx, viewport);
+        let job = app.pages.as_mut().expect("background request");
+        assert_eq!(job.index, 1);
+        let (tx, rx) = mpsc::channel();
+        job.job = Job(rx);
+        tx.send(Err(Error::LargeImage)).expect("size probe");
+        app.poll_page(&ctx, PAGE_CACHE_BYTES);
+        assert!(app.page_failure.is_none());
+        assert!(!app.textures.contains_key(&1));
+        assert!(app.deferred_pages.contains(&1));
+        app.queue_pages(&ctx, viewport);
+        assert_eq!(app.pages.take().expect("preload after large page").index, 2);
+        app.set_page(1);
+        app.queue_pages(&ctx, viewport);
+        assert_eq!(app.pages.take().expect("visible large page").index, 1);
+        app.set_page(2);
+        app.textures.insert(2, Rendered::Error(Error::Image));
+        app.textures.insert(3, Rendered::Error(Error::Image));
+        app.queue_pages(&ctx, viewport);
+        assert_eq!(app.pages.take().expect("backward preload").index, 1);
+        app.set_page(3);
+        app.queue_pages(&ctx, viewport);
+        assert!(app.pages.is_none(), "distant large page stays deferred");
+        app.open(&ctx, OpenSource::Selected(dir.path().join("mixed")));
+        assert!(app.deferred_pages.is_empty());
+        let _ = app
+            .open
+            .take()
+            .expect("reopen")
+            .0
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reopen finished");
+    }
+}
+
+#[test]
+fn foreground_can_claim_a_page_while_the_preload_probe_finishes() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    app.set_library_view(&ctx, false);
+    app.show_comic(book(&dir.path().join("comic")));
+    let (tx, rx) = mpsc::channel();
+    app.pages = Some(PageJob {
+        cancel: Default::default(),
+        generation: app.generation,
+        index: 2,
+        mode: app.cache_mode(),
+        target: RasterTarget::Fit([1920, 1080]),
+        job: Job(rx),
+    });
+    app.position.double = true;
+    app.set_page(1);
+    assert_eq!(app.visible_pages(), [1, 2]);
+    app.textures.insert(1, Rendered::Error(Error::Image));
+    tx.send(Err(Error::LargeImage))
+        .expect("defer now-visible page");
+    app.poll_page(&ctx, PAGE_CACHE_BYTES);
+    assert!(app.page_failure.is_none());
+    app.queue_pages(&ctx, Vec2::new(1920., 1080.));
+    assert_eq!(app.pages.as_ref().expect("second visible page").index, 2);
+}
+
+#[test]
+fn preparing_an_oversized_neighbor_keeps_a_turn_and_yields_to_a_jump() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let viewport = Vec2::new(1920.0, 1080.0);
+    for double in [false, true] {
+        let mut app = window(dir.path(), &ctx);
+        app.set_library_view(&ctx, false);
+        app.show_comic(book(&dir.path().join("comic")));
+        app.position.double = double;
+        app.textures.insert(0, Rendered::Error(Error::Image));
+        app.textures.insert(2, Rendered::Error(Error::Image));
+        app.deferred_pages.insert(1);
+        if double {
+            app.textures.insert(3, Rendered::Error(Error::Image));
+        }
+        app.queue_pages(&ctx, viewport);
+        let job = app.pages.as_mut().expect("preload oversized page 2");
+        assert_eq!(job.index, 1);
+        let (tx, rx) = mpsc::channel();
+        job.job = Job(rx);
+        let cancel = job.cancel.clone();
+        app.set_page(1);
+        app.queue_pages(&ctx, viewport);
+        assert!(!cancel.is_cancelled(), "finish the visible page");
+        app.textures.remove(&3);
+        app.set_page(3);
+        app.queue_pages(&ctx, viewport);
+        assert!(cancel.is_cancelled(), "yield to the new page");
+        tx.send(Err(Error::LargeImage)).expect("cancelled reply");
+        app.poll_page(&ctx, PAGE_CACHE_BYTES);
+        assert!(app.page_failure.is_none());
+        assert!(!app.textures.contains_key(&1));
+        app.queue_pages(&ctx, viewport);
+        assert_eq!(app.pages.as_ref().expect("foreground request").index, 3);
+    }
+}
+
+#[test]
+fn leaving_reader_or_turning_off_preload_stops_large_speculation() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let viewport = Vec2::new(1920.0, 1080.0);
+    for action in ["off", "library", "benchmark", "open"] {
+        let mut app = window(dir.path(), &ctx);
+        app.set_library_view(&ctx, false);
+        let path = dir.path().join(action);
+        app.show_comic(book(&path));
+        app.textures.insert(0, Rendered::Error(Error::Image));
+        app.textures.insert(2, Rendered::Error(Error::Image));
+        app.deferred_pages.insert(1);
+        app.queue_pages(&ctx, viewport);
+        let job = app.pages.as_ref().expect("preload oversized page");
+        assert_eq!(job.index, 1);
+        let cancel = job.cancel.clone();
+        match action {
+            "off" => {
+                app.preload = Preload::Off;
+                app.queue_pages(&ctx, viewport);
+                app.pages = None;
+                app.queue_pages(&ctx, viewport);
+                assert!(app.pages.is_none());
+            }
+            "library" => app.set_library_view(&ctx, true),
+            "benchmark" => app.browse_benchmark(&ctx),
+            "open" => app.open(&ctx, OpenSource::Selected(path)),
+            _ => unreachable!(),
+        }
+        assert!(cancel.is_cancelled(), "{action}");
+    }
+}
+
+#[test]
+fn blocked_ordinary_preload_does_not_starve_the_next_large_page() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    app.set_library_view(&ctx, false);
+    app.show_comic(book(&dir.path().join("comic")));
+    let viewport = Vec2::new(1920.0, 1080.0);
+    app.plan = app.page_plan(&ctx, viewport, 4);
+    app.textures.insert(0, Rendered::Error(Error::Image));
+    app.deferred_pages.insert(1);
+    app.preload_blocked = Some((2, PAGE_CACHE_BYTES + 1));
+    app.queue_pages(&ctx, viewport);
+    assert_eq!(
+        app.pages.take().expect("adjacent page gets a chance").index,
+        1
+    );
+    app.preload_blocked = Some((1, PAGE_CACHE_BYTES + 1));
+    app.queue_pages(&ctx, viewport);
+    assert!(app.pages.is_none(), "do not cycle between blocked pages");
 }

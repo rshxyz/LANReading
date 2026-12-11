@@ -18,6 +18,8 @@ use std::{
     io::{self, Cursor, Read, Seek},
 };
 
+mod png_rows;
+
 const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 const STANDARD_IMAGE_ALLOCATION: u64 = 256 * 1024 * 1024;
 const LARGE_IMAGE_ALLOCATION: u64 = 1024 * 1024 * 1024;
@@ -302,6 +304,12 @@ fn decode(bytes: Vec<u8>, target: RasterTarget, large: bool) -> Result<PageRaste
     }
     let original = [width, height];
     let bounds = target.bounds_for(original);
+    if large
+        && format == ImageFormat::Png
+        && let Some(raster) = png_rows::decode(&bytes, original, target)?
+    {
+        return Ok(raster);
+    }
     let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
     limits.max_image_width = Some(MAX_IMAGE_SIDE);
     limits.max_image_height = Some(MAX_IMAGE_SIDE);

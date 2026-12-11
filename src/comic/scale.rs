@@ -1,3 +1,4 @@
+use crate::{Error, Result};
 use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,76 @@ impl Scaler {
         Self::ALL.get(usize::from(code)).copied()
     }
 
+    fn kernel(self) -> (f32, fn(f32) -> f32) {
+        match self {
+            Self::Triangle => (1.0, triangle),
+            Self::Hermite => (1.0, hermite),
+            Self::Mitchell => (2.0, mitchell),
+            Self::CatmullRom => (2.0, catmull_rom),
+            Self::Lanczos3 => (3.0, lanczos3),
+        }
+    }
+
+    /// Accumulate the vertical filter as the decoder supplies source rows.
+    /// Each destination row receives contributions in the same order as resize_rows.
+    pub(crate) fn resize_scanlines(
+        self,
+        [width, height]: [u32; 2],
+        [out_width, out_height]: [u32; 2],
+        mut read: impl FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<RgbaImage> {
+        if width < out_width || height < out_height || out_width == 0 || out_height == 0 {
+            return Err(Error::Image);
+        }
+        let mut output = RgbaImage::new(out_width, out_height);
+        if [width, height] == [out_width, out_height] {
+            for row in output.chunks_exact_mut(width as usize * 4) {
+                read(row)?;
+            }
+            return Ok(output);
+        }
+        let (support, kernel) = self.kernel();
+        let columns = axis_weights(width, out_width, support, kernel);
+        let rows = axis_weights(height, out_height, support, kernel);
+        // At most 2 * support + 1 destination centers overlap a source row.
+        // One extra slot allows for rounding an endpoint at the widest kernel.
+        const SLOTS: usize = 8;
+        let mut buffers: [Vec<[f32; 4]>; SLOTS] = std::array::from_fn(|_| Vec::new());
+        let mut source = vec![0; width as usize * 4];
+        let mut first = 0;
+        let mut end = 0;
+        let stride = out_width as usize * 4;
+        for y in 0..height as usize {
+            read(&mut source)?;
+            while end < rows.len() && rows[end].start <= y {
+                if end - first >= SLOTS {
+                    return Err(Error::Image);
+                }
+                let slot = &mut buffers[end % SLOTS];
+                slot.resize(width as usize, [0.0; 4]);
+                slot.fill([0.0; 4]);
+                end += 1;
+            }
+            for i in first..end {
+                let row = &rows[i];
+                let weight = row.values.get(y - row.start).ok_or(Error::Image)?;
+                accumulate(&source, &mut buffers[i % SLOTS], *weight);
+            }
+            while first < end && rows[first].start + rows[first].values.len() == y + 1 {
+                finish_row(
+                    &buffers[first % SLOTS],
+                    &columns,
+                    &mut output.as_mut()[first * stride..(first + 1) * stride],
+                );
+                first += 1;
+            }
+        }
+        if first != rows.len() {
+            return Err(Error::Image);
+        }
+        Ok(output)
+    }
+
     pub(super) fn resize(
         self,
         image: &RgbaImage,
@@ -44,12 +115,14 @@ impl Scaler {
         large: bool,
     ) -> RgbaImage {
         use imageops::FilterType;
-        let (support, kernel, filter): (f32, fn(f32) -> f32, _) = match self {
-            Self::Triangle => (1.0, triangle, FilterType::Triangle),
-            Self::CatmullRom => (2.0, catmull_rom, FilterType::CatmullRom),
-            Self::Lanczos3 => (3.0, lanczos3, FilterType::Lanczos3),
-            Self::Hermite => return resize_rows(image, width, height, 1.0, hermite),
-            Self::Mitchell => return resize_rows(image, width, height, 2.0, mitchell),
+        let (support, kernel) = self.kernel();
+        let filter = match self {
+            Self::Triangle => FilterType::Triangle,
+            Self::CatmullRom => FilterType::CatmullRom,
+            Self::Lanczos3 => FilterType::Lanczos3,
+            Self::Hermite | Self::Mitchell => {
+                return resize_rows(image, width, height, support, kernel);
+            }
         };
         // imageops expects premultiplied alpha. The row resizer weights color by alpha itself.
         if large
@@ -170,31 +243,39 @@ fn resize_rows(
         for (index, weight) in row.values.iter().copied().enumerate() {
             let offset = (row.start + index) * source_stride;
             let source = &image.as_raw()[offset..offset + source_stride];
-            for (pixel, sum) in source.as_chunks::<4>().0.iter().zip(&mut scratch) {
-                let alpha_weight = f32::from(pixel[3]) * weight;
-                for channel in 0..3 {
-                    sum[channel] += f32::from(pixel[channel]) * alpha_weight;
-                }
-                sum[3] += alpha_weight;
+            accumulate(source, &mut scratch, weight);
+        }
+        finish_row(&scratch, &columns, dest);
+    }
+    output
+}
+
+fn accumulate(source: &[u8], scratch: &mut [[f32; 4]], weight: f32) {
+    for (pixel, sum) in source.as_chunks::<4>().0.iter().zip(scratch) {
+        let alpha_weight = f32::from(pixel[3]) * weight;
+        for channel in 0..3 {
+            sum[channel] += f32::from(pixel[channel]) * alpha_weight;
+        }
+        sum[3] += alpha_weight;
+    }
+}
+
+fn finish_row(scratch: &[[f32; 4]], columns: &[Weights], dest: &mut [u8]) {
+    for (column, pixel) in columns.iter().zip(dest.as_chunks_mut::<4>().0) {
+        let mut sum = [0.0; 4];
+        for (index, weight) in column.values.iter().copied().enumerate() {
+            for (sum, sample) in sum.iter_mut().zip(scratch[column.start + index]) {
+                *sum += sample * weight;
             }
         }
-        for (column, pixel) in columns.iter().zip(dest.as_chunks_mut::<4>().0) {
-            let mut sum = [0.0; 4];
-            for (index, weight) in column.values.iter().copied().enumerate() {
-                for (sum, sample) in sum.iter_mut().zip(scratch[column.start + index]) {
-                    *sum += sample * weight;
-                }
-            }
-            let alpha = sum[3];
-            pixel[3] = alpha.round() as u8;
-            if pixel[3] != 0 {
-                for channel in 0..3 {
-                    pixel[channel] = (sum[channel] / alpha).round() as u8;
-                }
+        let alpha = sum[3];
+        pixel[3] = alpha.round() as u8;
+        if pixel[3] != 0 {
+            for channel in 0..3 {
+                pixel[channel] = (sum[channel] / alpha).round() as u8;
             }
         }
     }
-    output
 }
 
 #[cfg(test)]

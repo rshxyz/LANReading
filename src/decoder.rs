@@ -20,6 +20,7 @@ use std::{
     fs::File,
     io::{self, IoSlice, IoSliceMut, Read, Write},
     mem::MaybeUninit,
+    net::Shutdown,
     os::unix::net::UnixStream,
     path::Path,
     process::{Child, Command, Stdio},
@@ -164,6 +165,50 @@ impl DecoderLimit {
     }
 }
 
+/// One Reader request can interrupt only its own temporary large-image worker.
+/// Shutting down the parent's socket wakes a blocked reply. The worker owner
+/// then kills and reaps the child using the normal failed-exchange path.
+#[derive(Default)]
+pub struct LargePageCancel(Mutex<CancelState>);
+
+#[derive(Default)]
+enum CancelState {
+    #[default]
+    Pending,
+    Attached(UnixStream),
+    Cancelled,
+}
+
+impl LargePageCancel {
+    pub fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if let CancelState::Attached(socket) =
+            std::mem::replace(&mut *state, CancelState::Cancelled)
+        {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn attach(&self, socket: &UnixStream) -> Result<()> {
+        let mut state = self.0.lock().map_err(|_| Error::Worker)?;
+        match *state {
+            CancelState::Pending => {
+                *state = CancelState::Attached(socket.try_clone()?);
+                Ok(())
+            }
+            CancelState::Cancelled => Err(Error::LargeImage),
+            CancelState::Attached(_) => Err(Error::Worker),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(
+            *self.0.lock().unwrap_or_else(|err| err.into_inner()),
+            CancelState::Cancelled
+        )
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Worker {
     socket: UnixStream,
@@ -174,11 +219,18 @@ pub(crate) struct Worker {
 
 impl Worker {
     pub(crate) fn start(executable: &Path) -> Result<Self> {
-        Self::start_worker(executable, false)
+        Self::start_worker(executable, false, None)
     }
 
-    fn start_worker(executable: &Path, large: bool) -> Result<Self> {
+    fn start_worker(
+        executable: &Path,
+        large: bool,
+        cancel: Option<&LargePageCancel>,
+    ) -> Result<Self> {
         let (socket, peer) = UnixStream::pair().map_err(|_| Error::DecoderLaunch)?;
+        if let Some(cancel) = cancel {
+            cancel.attach(&socket)?;
+        }
         socket
             .set_write_timeout(Some(RESPONSE_TIMEOUT))
             .map_err(|_| Error::DecoderLaunch)?;
@@ -220,6 +272,7 @@ impl Worker {
     pub(crate) fn retry_large(
         result: Result<PageRaster>,
         executable: &Path,
+        cancel: Option<&LargePageCancel>,
         read: impl FnOnce(&mut Self) -> Result<PageRaster>,
     ) -> Result<PageRaster> {
         if !matches!(result, Err(Error::LargeImage)) {
@@ -227,8 +280,16 @@ impl Worker {
         }
         // Keep the higher memory budget in a separate worker for one page.
         let _permit = LARGE_DECODE.lock().map_err(|_| Error::Worker)?;
-        let mut worker = Self::start_worker(executable, true)?;
-        read(&mut worker)
+        let response =
+            Self::start_worker(executable, true, cancel).and_then(|mut worker| read(&mut worker));
+        // A cancelled request remains eligible for a later read. Real sandbox,
+        // source and format failures must keep their original meaning.
+        if matches!(response, Err(Error::DecoderReply | Error::DecoderStartup))
+            && cancel.is_some_and(LargePageCancel::is_cancelled)
+        {
+            return Err(Error::LargeImage);
+        }
+        response
     }
 
     pub(crate) fn open_archive(&mut self, file: &File) -> Result<Vec<bool>> {
@@ -651,6 +712,50 @@ mod tests {
         assert!(matches!(
             Worker::start(&early_exit),
             Err(Error::DecoderStartup)
+        ));
+    }
+
+    #[test]
+    fn cancelling_an_active_large_read_reaps_its_worker_and_releases_the_permit() {
+        let script = worker_script("printf '\\000'\nexec sleep 30");
+        let cancel = LargePageCancel::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pid = thread::scope(|scope| {
+            let child = scope.spawn(|| {
+                Worker::retry_large(Err(Error::LargeImage), &script, Some(&cancel), |decoder| {
+                    tx.send(decoder.child.as_ref().expect("worker").id())
+                        .expect("PID");
+                    decoder.archive_page(0, RasterTarget::Fit([1, 1]))
+                })
+            });
+            let pid = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker ready");
+            let start = Instant::now();
+            cancel.cancel();
+            cancel.cancel();
+            assert!(matches!(
+                child.join().expect("worker thread"),
+                Err(Error::LargeImage)
+            ));
+            assert!(start.elapsed() < Duration::from_secs(3));
+            pid
+        });
+        let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while proc.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!proc.exists(), "cancelled worker must be reaped");
+        let denied = worker_script("printf '\\001'");
+        assert!(matches!(
+            Worker::retry_large(
+                Err(Error::LargeImage),
+                &denied,
+                Some(&LargePageCancel::default()),
+                |_| unreachable!()
+            ),
+            Err(Error::Sandbox)
         ));
     }
 

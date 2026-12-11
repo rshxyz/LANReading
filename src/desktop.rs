@@ -22,7 +22,7 @@ use lanreading::{
     comic::{
         Comic, MAX_IMAGE_SIDE, MAX_RASTER_SIDE, PageRaster, RasterTarget, Scaler, fitted_dimensions,
     },
-    decoder::DecoderLimit,
+    decoder::{DecoderLimit, LargePageCancel},
     library::{self, Entry, Folder, Scan, ScanScope, Sort},
     reading::Position,
     state::{self, LibraryIndex, ReadingProgress},
@@ -684,16 +684,12 @@ struct PageLoad {
 
 impl PageLoad {
     fn read(comic: &Comic, page: usize, target: RasterTarget) -> Result<Self> {
-        Self::decode(comic, page, target, false)
+        Self::timed(|| comic.read_page_raster(page, target))
     }
 
-    fn decode(comic: &Comic, page: usize, target: RasterTarget, retry: bool) -> Result<Self> {
+    fn timed(read: impl FnOnce() -> Result<PageRaster>) -> Result<Self> {
         let start = Instant::now();
-        let raster = if retry {
-            comic.retry_page_raster(page, target)?
-        } else {
-            comic.read_page_raster(page, target)?
-        };
+        let raster = read()?;
         let elapsed = start.elapsed();
         Ok(Self {
             image: texture_from_raster(raster),
@@ -780,6 +776,7 @@ struct CachedCover {
 }
 
 struct PageJob {
+    cancel: Arc<LargePageCancel>,
     generation: u64,
     index: usize,
     mode: CacheMode,
@@ -912,6 +909,7 @@ pub struct ReaderApp {
     plan_changed: Instant,
     preload: Preload,
     preload_blocked: Option<(usize, usize)>,
+    deferred_pages: BTreeSet<usize>,
     position: Position,
     scroll_page_turn: ScrollPageTurn,
     jump: usize,
@@ -1109,6 +1107,7 @@ impl ReaderApp {
             plan_changed: Instant::now(),
             preload: settings.reader.preload,
             preload_blocked: None,
+            deferred_pages: BTreeSet::new(),
             position: Position {
                 double: settings.reader.two_pages,
                 ..Position::default()
@@ -2062,6 +2061,7 @@ impl ReaderApp {
                 )
                 .clicked()
             {
+                self.cancel_large_page();
                 self.benchmark.compare();
             }
         });
@@ -3130,6 +3130,7 @@ impl eframe::App for ReaderApp {
     }
 
     fn on_exit(&mut self) {
+        self.cancel_large_page();
         if self.flush_progress().is_err() {
             eprintln!("Could not save reading positions.");
         }

@@ -1,4 +1,7 @@
-use crate::{Error, Result, decoder::Worker};
+use crate::{
+    Error, Result,
+    decoder::{LargePageCancel, Worker},
+};
 use image::RgbaImage;
 use rustix::{
     fd::AsFd,
@@ -82,7 +85,7 @@ impl RasterTarget {
 enum PageRead {
     Read,
     Retry,
-    Cover,
+    Background,
 }
 
 #[derive(Debug)]
@@ -342,13 +345,17 @@ impl Comic {
         }
     }
 
-    /// A cover only probes large pages. Never queue a large worker for background work.
     pub fn read_cover(&self) -> Result<PageRaster> {
-        self.render_page(
+        self.preload_page_raster(
             self.index_for_saved_page(0),
             RasterTarget::Fit([COVER_SIDE; 2]),
-            PageRead::Cover,
         )
+    }
+
+    /// Background requests stop at the regular worker's size check. Reader
+    /// can retry a deferred page with read_page_raster when it becomes visible.
+    pub fn preload_page_raster(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
+        self.render_page(index, target, PageRead::Background, None)
     }
 
     pub fn read_page(&self, index: usize) -> Result<RgbaImage> {
@@ -361,11 +368,22 @@ impl Comic {
     }
 
     pub fn read_page_raster(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
-        self.render_page(index, target, PageRead::Read)
+        self.render_page(index, target, PageRead::Read, None)
     }
 
     pub fn retry_page_raster(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
-        self.render_page(index, target, PageRead::Retry)
+        self.render_page(index, target, PageRead::Retry, None)
+    }
+
+    /// A cancelled large decode returns LargeImage so Reader can defer it.
+    /// Ordinary pages always finish on the shared regular worker.
+    pub fn read_interruptible_page(
+        &self,
+        index: usize,
+        target: RasterTarget,
+        cancel: &LargePageCancel,
+    ) -> Result<PageRaster> {
+        self.render_page(index, target, PageRead::Read, Some(cancel))
     }
 
     fn render_page(
@@ -373,6 +391,7 @@ impl Comic {
         index: usize,
         target: RasterTarget,
         mode: PageRead,
+        cancel: Option<&LargePageCancel>,
     ) -> Result<PageRaster> {
         if index >= self.page_count() {
             return Err(Error::Empty);
@@ -416,10 +435,10 @@ impl Comic {
                 if matches!(result, Err(Error::DecoderReply)) {
                     *worker = None;
                 }
-                let result = if mode == PageRead::Cover {
+                let result = if mode == PageRead::Background {
                     result
                 } else {
-                    Worker::retry_large(result, executable, |decoder| {
+                    Worker::retry_large(result, executable, cancel, |decoder| {
                         stamp.verify(&file)?;
                         decoder.image_file(&file, target)
                     })
@@ -441,10 +460,10 @@ impl Comic {
                     *worker = replacement;
                 }
                 let result = worker.archive_page(index, target);
-                let result = if mode == PageRead::Cover {
+                let result = if mode == PageRead::Background {
                     result
                 } else {
-                    Worker::retry_large(result, executable, |decoder| {
+                    Worker::retry_large(result, executable, cancel, |decoder| {
                         stamp.verify(file)?;
                         self.load_archive(decoder, file, *stamp)?;
                         decoder.archive_page(index, target)

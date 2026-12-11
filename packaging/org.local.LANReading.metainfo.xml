@@ -17,6 +17,9 @@
   <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="1.0.11" date="2026-12-11">
+      <description><p>Reader can interrupt a large preload to show the page you selected. Large static, noninterlaced PNGs use less memory.</p></description>
+    </release>
     <release version="1.0.10" date="2026-12-11">
       <description>
         <p>Share a comics folder read-only in Flatseal or with flatpak override before opening it. LANReading no longer requests access to Documents by default.</p>

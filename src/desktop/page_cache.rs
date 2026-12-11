@@ -114,6 +114,12 @@ impl ReaderApp {
         let count = comic.page_count();
         let visible = self.position.page_range(count);
         let result = result.and_then(|result| result);
+        // A probe or cancelled decode identifies a large page without
+        // installing a placeholder or pausing the queue.
+        if matches!(result, Err(Error::LargeImage)) {
+            self.deferred_pages.insert(index);
+            return;
+        }
         if let Err(
             error @ (Error::DecoderReply
             | Error::DecoderLaunch
@@ -171,6 +177,53 @@ impl ReaderApp {
         budget.saturating_sub(self.cached_page_bytes() - replaced)
     }
 
+    pub(super) fn cancel_large_page(&self) {
+        if let Some(job) = &self.pages {
+            job.cancel.cancel();
+        }
+    }
+
+    fn pages_per_turn(&self) -> usize {
+        if self.position.double { 2 } else { 1 }
+    }
+
+    // Give ordinary pages within two turns a head start. Limit large
+    // speculation to the adjacent page or spread, even with Full comic.
+    fn next_request(
+        &self,
+        visible: &Range<usize>,
+        cached: Range<usize>,
+        exact: bool,
+    ) -> Option<usize> {
+        let turn = self.pages_per_turn();
+        let mut adjacent_large = None;
+        for index in preload_order(visible, cached) {
+            let distance = preload_priority(visible, index).0;
+            if distance > 2 * turn && adjacent_large.is_some() {
+                break;
+            }
+            if self
+                .textures
+                .get(&index)
+                .is_some_and(|page| page.fits(self.plan.target(index), exact && distance == 0))
+            {
+                continue;
+            }
+            if distance == 0 || !self.deferred_pages.contains(&index) {
+                return Some(index);
+            }
+            if distance <= turn {
+                // Under cache pressure, use the same nearest-first order as
+                // eviction. A blocked farther page must not stall this one.
+                if self.preload_blocked.is_some() {
+                    return Some(index);
+                }
+                adjacent_large.get_or_insert(index);
+            }
+        }
+        adjacent_large
+    }
+
     pub(super) fn queue_pages(&mut self, ctx: &egui::Context, viewport: Vec2) {
         let Some(comic) = self.comic.clone().filter(|_| !self.library_view) else {
             return;
@@ -185,18 +238,30 @@ impl ReaderApp {
         self.plan = plan;
         let cached = self.preload.cached_range(&visible, count);
         self.textures.retain(|index, _| cached.contains(index));
-        if self.pages.is_some() || self.page_failure.is_some() {
+        let exact = self.precise_viewport() && (visible.len() == 1 || plan.spread.is_some());
+        if let Some(job) = &self.pages {
+            // Keep an in-flight page if it is now visible. Otherwise, let a
+            // missing foreground texture interrupt only the temporary worker.
+            if job.mode != self.cache_mode()
+                || !cached.contains(&job.index)
+                || preload_priority(&visible, job.index).0 > self.pages_per_turn()
+                || (!visible.contains(&job.index)
+                    && visible.clone().any(|index| {
+                        !self
+                            .textures
+                            .get(&index)
+                            .is_some_and(|page| page.fits(plan.target(index), exact))
+                    }))
+            {
+                job.cancel.cancel();
+            }
             return;
         }
-        let exact = self.precise_viewport() && (visible.len() == 1 || plan.spread.is_some());
+        if self.page_failure.is_some() {
+            return;
+        }
         let retry = self.retry_page;
-        let Some(index) = retry.or_else(|| {
-            preload_order(&visible, cached).find(|&page| {
-                !self.textures.get(&page).is_some_and(|image| {
-                    image.fits(plan.target(page), exact && visible.contains(&page))
-                })
-            })
-        }) else {
+        let Some(index) = retry.or_else(|| self.next_request(&visible, cached, exact)) else {
             self.preload_blocked = None;
             return;
         };
@@ -228,15 +293,29 @@ impl ReaderApp {
         }
         let target = plan.target(index);
         let retry = self.retry_page.take().is_some();
-        if visible.contains(&index) {
+        let foreground = visible.contains(&index) || retry;
+        if foreground {
             self.stop_cover_batch();
         }
+        let allow_large = foreground || self.deferred_pages.contains(&index);
+        let cancel = Arc::new(LargePageCancel::default());
         self.pages = Some(PageJob {
+            cancel: cancel.clone(),
             generation: self.generation,
             index,
             mode: self.cache_mode(),
             target,
-            job: Job::start(ctx, move || PageLoad::decode(&comic, index, target, retry)),
+            job: Job::start(ctx, move || {
+                PageLoad::timed(|| {
+                    if retry {
+                        comic.retry_page_raster(index, target)
+                    } else if allow_large {
+                        comic.read_interruptible_page(index, target, &cancel)
+                    } else {
+                        comic.preload_page_raster(index, target)
+                    }
+                })
+            }),
         });
     }
 }
