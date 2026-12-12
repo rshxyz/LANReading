@@ -104,13 +104,19 @@ Settings are saved as you change them.
 
 ### Preferences saved from the toolbars
 
-| Where | What gets saved |
-| --- | --- |
-| Reader | Manga direction, two-page view, fullscreen, hidden bars, and preload. Preload defaults to Full comic. You can turn it off or choose 5, 10, or 20 pages each way. For pages above 33,554,432 pixels, Reader preloads only the neighboring page or spread in each direction. Nearby ordinary pages load first. Jumping to an uncached page interrupts an unneeded preload. Turning to a page already loading lets it finish. If you return to a skipped page before it is cached, Reader loads it again. Reader and Benchmark share a 512 MiB texture cache per window. |
-| Library | Startup folder, List or Thumbnails, sort order, and visible columns. The defaults are All folders, List, and Name A–Z, with Name, Library, File size, and Last modified visible. Click a column to sort. |
-| Benchmark Reader | The middle and right downsamplers. They start at Triangle and Lanczos3. |
+| Toolbar | Saved preference | Default |
+| --- | --- | --- |
+| Reader | Reading direction and layout | Left to right, single page |
+| Reader | Fullscreen and bar visibility | Windowed, all bars visible |
+| Reader | Preload | Full comic |
+| Library | Startup folder | All folders |
+| Library | View and sort order | List, Name A–Z |
+| Library | Visible columns | Name, Library, File size, Last modified |
+| Benchmark Reader | Middle and right downsamplers | Triangle, Lanczos3 |
 
-**Name A–Z** and **Name Z–A** sort full filenames. Choose **Comic title A–Z** to put an unnumbered comic before its numbered issues. This option compares titles first and uses the archive extension to break ties. Both styles sort digits numerically.
+- Preload 5, 10 or 20 pages in each direction, choose **Full comic**, or turn preloading off.
+- **Full comic** loads nearby pages first, up to the 512 MiB cache shared by Reader and Benchmark Reader in each window.
+- Click a column to sort. **Name** includes the extension. **Comic title A–Z** sorts `Series.cbz`, `Series 2.cbz`, then `Series 10.cbz`.
 
 ## Library data on disk
 
@@ -163,42 +169,67 @@ omitted when empty.
 
 ## Security review
 
-- The bundle requests Wayland and graphics devices. You choose which folders to share. LANReading requires read-only mounts for comics and libraries. The in-app picker uses existing grants, and saved library roots reopen without following symlinks.
-- Decoder workers accept read-only regular files and require Landlock ABI 6 and seccomp. Seccomp rejects `PROT_EXEC` in `mmap` and `mprotect` after decoder startup. The encoded page and its ZIP-compressed entry each have a 64 MiB limit. Images can be up to 32,768 pixels per side and 121,500,000 pixels total, including 9,000 × 13,500 px in either orientation. The renderer receives images up to 8,192 pixels per side, within the graphics limit. Both the app and workers disable core dumps.
-- The regular worker uses a 512 MiB Linux data limit and a 256 MiB best-effort image-library budget. Pages above 33,554,432 pixels use a temporary worker with a 2 GiB Linux data limit and a 1 GiB best-effort image-library budget. Each app instance dispatches one large page at a time. Resizing uses a row at a time for large pages, transparent images and memory-intensive resizes.
-- The large worker decodes static, noninterlaced PNGs one row at a time. It keeps the encoded file, filter buffers and final image in memory. Other images still use the full decoded source. When shrinking large RGB or grayscale JPEG and WebP pages, the worker converts one row at a time to avoid a second full-size copy.
-- Optional saves use private files and atomic writes. A settings lock and per-file revisions guard against stale writes from other windows. The decoder uses the allocator configured through `LD_PRELOAD` when present.
-- Archive pages decode in memory. The Flatpak has no network permission. The Linux AT-SPI screen-reader integration was removed.
+- **Flatpak** grants Wayland and graphics access. The default permissions exclude network access and user folders. Comics must be on read-only mounts. A per-file portal grant is insufficient. Saved folders reopen without following symlinks.
+- **Decoder workers** require Landlock ABI 6 and seccomp before accepting a file. Seccomp blocks opening files and creating sockets. It rejects `PROT_EXEC` in `mmap` and `mprotect`. The app and workers disable core dumps.
+- **ZIP and CBZ** pages load in memory. Workers reject unsafe paths, symlinks and duplicate names. They check headers, sizes and CRCs as each page loads.
+- **Storage** uses private files and atomic writes. A settings lock and file revisions guard against stale writes from other windows.
 
-To report a vulnerability, see the [Security policy](SECURITY.md).
+| Limit | Regular worker | Temporary large worker |
+| --- | ---: | ---: |
+| Source pixels | Up to 33,554,432 | 33,554,433–121,500,000 |
+| Linux data limit (`RLIMIT_DATA`, hard maximum) | 512 MiB | 2 GiB |
+| Image library budget (best effort) | 256 MiB | 1 GiB |
+| Reply timeout | 15 seconds | 60 seconds |
+
+These limits apply per worker. Total app memory also includes the interface, textures and other workers.
+
+| Input or output | Limit |
+| --- | --- |
+| Comic | 10,000 pages |
+| ZIP archive | 20,000 entries, 32 MiB index |
+| Encoded image | 64 MiB per page and 64 MiB per compressed ZIP entry |
+| Source dimensions | 32,768 px per side and 121,500,000 pixels total (9,000 × 13,500 in either orientation) |
+| Output texture | 8,192 px per side or the graphics limit, whichever is lower |
+
+[Decoder sandbox](src/decoder/sandbox.rs) · [Archive checks](src/decoder/archive.rs) · [Report a vulnerability](SECURITY.md)
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    files["Comic archives and image folders"]
-    display["Wayland display"]
-    subgraph flatpak["LANReading Flatpak"]
-        library["Library, picker, and comic loader"]
-        reader["Reader and Benchmark · egui and in-memory caches"]
-        decoder["Decoder subprocess · archive parsing, image decoding, CPU downsampling"]
+    files["Read-only comic folders"]
+    subgraph app["LANReading Flatpak"]
+        ui["Main process · egui, Library, Reader and Benchmark"]
+        storage["Private JSON files"]
+        subgraph workers["Sandboxed CPU decoding and downsampling"]
+            regular["Regular worker · pages and covers"]
+            large["Temporary worker · one large page"]
+        end
         renderer["wgpu · Vulkan"]
-        storage["App-private JSON · settings, optional library and progress"]
-        library -->|Selected comic| reader
-        reader -->|Read-only file descriptors and requests| decoder
-        decoder -->|RGBA pixels| reader
-        reader -->|Textures| renderer
-        reader <-->|Load and save| storage
+        ui <-->|Settings and saves| storage
+        ui <--> regular
+        ui <--> large
+        ui -->|Textures| renderer
     end
-    files -->|Read-only mounts| library
-    renderer --> display
+    files --> ui
+    renderer --> display["Wayland display"]
 ```
 
-The main process sends read-only file descriptors over a local Unix socket. The worker enforces Landlock and seccomp before it receives a file. It parses archives, decodes pages, and returns pixel data that the main process checks before uploading textures. [Library](src/library.rs) · [Comic loader](src/comic.rs) · [Desktop](src/desktop.rs) · [Decoder](src/decoder.rs) · [Storage](src/state.rs)
+Workers accept only read-only regular files passed over a Unix socket. They parse archives and return RGBA pixels. The app checks dimensions and buffer sizes before uploading textures.
+
+| Component | Behavior |
+| --- | --- |
+| [Reader](src/desktop/page_cache.rs) | Reuses a worker per comic. A jump to an uncached page can interrupt a preload. Turning to the page already loading lets it finish. |
+| [Large pages](src/decoder.rs) | Each app instance decodes one large page at a time. Large-page preloading extends one page or spread in each direction. |
+| [PNG](src/decoder/archive/png_rows.rs) | Large static, noninterlaced images decode row by row. |
+| [JPEG and WebP](src/decoder/archive.rs) | Workers decode the full image. When shrinking large RGB or grayscale pages, they convert rows individually to avoid a second full-size copy. |
+| [Covers](src/desktop.rs) | Library and Benchmark Library share up to 300 covers, each at most 192 px per side. Regular workers load covers while you read or the window is covered. A visible page takes priority after the current cover. |
+
+The decoder inherits `LD_PRELOAD` when set. The Flatpak disables Mesa’s shader disk cache. LANReading omits Linux AT-SPI screen-reader integration.
+
+[Library](src/library.rs) · [Comic loader](src/comic.rs) · [Storage](src/state.rs)
 
 ## Developer launch options
-
-wgpu renders the egui interface with Vulkan. The CPU decodes and downsamples pages. The Flatpak disables Mesa’s shader disk cache. Library and Benchmark Library share an in-memory cache of up to 300 covers. Preloading continues while the window is covered. Cover requests use only the regular worker and return images up to 192 pixels per side. When a visible page needs decoding, a cover already in progress can finish before the batch pauses.
 
 | Option | Action |
 | --- | --- |
