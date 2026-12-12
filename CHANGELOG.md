@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.12
+
+- Interrupt regular background page loads when jumping to an uncached page. Keep a preload running when you turn to that page.
+- Reduce peak memory when shrinking large RGB and grayscale JPEG or WebP pages.
+
 ## 1.0.11
 
 - Preload nearby ordinary pages first, then oversized neighbors. Interrupt a large background decode when another page needs to be shown.

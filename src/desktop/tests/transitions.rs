@@ -183,6 +183,7 @@ fn late_page_error_cannot_poison_new_open() {
     let mut app = window(root.path(), &ctx);
     let (tx, rx) = mpsc::channel();
     app.pages = Some(PageJob {
+        allow_large: true,
         cancel: Default::default(),
         generation: app.generation,
         index: 2,
@@ -532,6 +533,7 @@ fn foreground_can_claim_a_page_while_the_preload_probe_finishes() {
     app.show_comic(book(&dir.path().join("comic")));
     let (tx, rx) = mpsc::channel();
     app.pages = Some(PageJob {
+        allow_large: true,
         cancel: Default::default(),
         generation: app.generation,
         index: 2,
@@ -549,6 +551,46 @@ fn foreground_can_claim_a_page_while_the_preload_probe_finishes() {
     assert!(app.page_failure.is_none());
     app.queue_pages(&ctx, Vec2::new(1920., 1080.));
     assert_eq!(app.pages.as_ref().expect("second visible page").index, 2);
+}
+
+#[test]
+fn a_regular_preload_yields_only_to_a_missing_visible_page() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let ctx = egui::Context::default();
+    let viewport = Vec2::new(1920.0, 1080.0);
+    for double in [false, true] {
+        let mut app = window(dir.path(), &ctx);
+        app.set_library_view(&ctx, false);
+        app.show_comic(book(&dir.path().join("comic")));
+        app.position.double = double;
+        app.textures.insert(0, Rendered::Error(Error::Image));
+        app.textures.insert(2, Rendered::Error(Error::Image));
+        app.textures.insert(3, Rendered::Error(Error::Image));
+        app.queue_pages(&ctx, viewport);
+        let job = app.pages.as_mut().expect("preload page 2");
+        assert_eq!(job.index, 1);
+        assert!(!job.allow_large);
+        let (tx, rx) = mpsc::channel();
+        job.job = Job(rx);
+        let cancel = job.cancel.clone();
+        app.set_page(1);
+        app.queue_pages(&ctx, viewport);
+        assert!(!cancel.is_cancelled(), "keep the requested page or spread");
+        app.set_page(3);
+        app.queue_pages(&ctx, viewport);
+        assert!(!cancel.is_cancelled(), "the destination is cached");
+        app.textures.remove(&3);
+        app.queue_pages(&ctx, viewport);
+        assert!(cancel.is_cancelled(), "make room for the visible page");
+        tx.send(Err(Error::PreloadCancelled)).expect("interrupted");
+        app.poll_page(&ctx, PAGE_CACHE_BYTES);
+        assert!(app.page_failure.is_none());
+        assert!(!app.deferred_pages.contains(&1));
+        assert!(!app.textures.contains_key(&1));
+        assert!(app.textures.contains_key(&0));
+        app.queue_pages(&ctx, viewport);
+        assert_eq!(app.pages.as_ref().expect("requested page").index, 3);
+    }
 }
 
 #[test]

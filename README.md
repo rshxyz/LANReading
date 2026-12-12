@@ -47,7 +47,7 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 No folders are shared by default. Replace `$HOME/Comics` with your comics folder.
 
 ```sh
-flatpak install --user --bundle ./LANReading-1.0.11-x86_64.flatpak
+flatpak install --user --bundle ./LANReading-1.0.12-x86_64.flatpak
 flatpak override --user --filesystem="$HOME/Comics:ro" org.local.LANReading
 ```
 
@@ -106,7 +106,7 @@ Settings are saved as you change them.
 
 | Where | What gets saved |
 | --- | --- |
-| Reader | Manga direction, two-page view, fullscreen, hidden bars, and preload. Preload defaults to Full comic. You can turn it off or choose 5, 10, or 20 pages each way. For pages above 33,554,432 pixels, Reader preloads only the neighboring page or spread in each direction. Nearby ordinary pages load first. Jumping to an uncached page interrupts a large decode you no longer need. Reader and Benchmark share a 512 MiB texture cache per window. |
+| Reader | Manga direction, two-page view, fullscreen, hidden bars, and preload. Preload defaults to Full comic. You can turn it off or choose 5, 10, or 20 pages each way. For pages above 33,554,432 pixels, Reader preloads only the neighboring page or spread in each direction. Nearby ordinary pages load first. Jumping to an uncached page interrupts an unneeded preload. Turning to a page already loading lets it finish. If you return to a skipped page before it is cached, Reader loads it again. Reader and Benchmark share a 512 MiB texture cache per window. |
 | Library | Startup folder, List or Thumbnails, sort order, and visible columns. The defaults are All folders, List, and Name A–Z, with Name, Library, File size, and Last modified visible. Click a column to sort. |
 | Benchmark Reader | The middle and right downsamplers. They start at Triangle and Lanczos3. |
 
@@ -166,7 +166,7 @@ omitted when empty.
 - The bundle requests Wayland and graphics devices. You choose which folders to share. LANReading requires read-only mounts for comics and libraries. The in-app picker uses existing grants, and saved library roots reopen without following symlinks.
 - Decoder workers accept read-only regular files and require Landlock ABI 6 and seccomp. Seccomp rejects `PROT_EXEC` in `mmap` and `mprotect` after decoder startup. The encoded page and its ZIP-compressed entry each have a 64 MiB limit. Images can be up to 32,768 pixels per side and 121,500,000 pixels total, including 9,000 × 13,500 px in either orientation. The renderer receives images up to 8,192 pixels per side, within the graphics limit. Both the app and workers disable core dumps.
 - The regular worker uses a 512 MiB Linux data limit and a 256 MiB best-effort image-library budget. Pages above 33,554,432 pixels use a temporary worker with a 2 GiB Linux data limit and a 1 GiB best-effort image-library budget. Each app instance dispatches one large page at a time. Resizing uses a row at a time for large pages, transparent images and memory-intensive resizes.
-- The large worker decodes static, noninterlaced PNGs one row at a time. It keeps the encoded file, filter buffers and final image in memory. Other images, including interlaced PNGs and APNGs, still use the full decoded source.
+- The large worker decodes static, noninterlaced PNGs one row at a time. It keeps the encoded file, filter buffers and final image in memory. Other images still use the full decoded source. When shrinking large RGB or grayscale JPEG and WebP pages, the worker converts one row at a time to avoid a second full-size copy.
 - Optional saves use private files and atomic writes. A settings lock and per-file revisions guard against stale writes from other windows. The decoder uses the allocator configured through `LD_PRELOAD` when present.
 - Archive pages decode in memory. The Flatpak has no network permission. The Linux AT-SPI screen-reader integration was removed.
 

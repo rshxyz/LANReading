@@ -114,7 +114,10 @@ impl ReaderApp {
         let count = comic.page_count();
         let visible = self.position.page_range(count);
         let result = result.and_then(|result| result);
-        // A probe or cancelled decode identifies a large page without
+        if matches!(result, Err(Error::PreloadCancelled)) {
+            return;
+        }
+        // A probe or interrupted large decode identifies a large page without
         // installing a placeholder or pausing the queue.
         if matches!(result, Err(Error::LargeImage)) {
             self.deferred_pages.insert(index);
@@ -177,7 +180,7 @@ impl ReaderApp {
         budget.saturating_sub(self.cached_page_bytes() - replaced)
     }
 
-    pub(super) fn cancel_large_page(&self) {
+    pub(super) fn cancel_page_job(&self) {
         if let Some(job) = &self.pages {
             job.cancel.cancel();
         }
@@ -240,11 +243,12 @@ impl ReaderApp {
         self.textures.retain(|index, _| cached.contains(index));
         let exact = self.precise_viewport() && (visible.len() == 1 || plan.spread.is_some());
         if let Some(job) = &self.pages {
-            // Keep an in-flight page if it is now visible. Otherwise, let a
-            // missing foreground texture interrupt only the temporary worker.
+            // A regular preload can run anywhere in the selected range.
+            // Only large preloads are limited to the adjacent page or spread.
             if job.mode != self.cache_mode()
                 || !cached.contains(&job.index)
-                || preload_priority(&visible, job.index).0 > self.pages_per_turn()
+                || (job.allow_large
+                    && preload_priority(&visible, job.index).0 > self.pages_per_turn())
                 || (!visible.contains(&job.index)
                     && visible.clone().any(|index| {
                         !self
@@ -298,8 +302,9 @@ impl ReaderApp {
             self.stop_cover_batch();
         }
         let allow_large = foreground || self.deferred_pages.contains(&index);
-        let cancel = Arc::new(LargePageCancel::default());
+        let cancel = Arc::new(PageCancel::default());
         self.pages = Some(PageJob {
+            allow_large,
             cancel: cancel.clone(),
             generation: self.generation,
             index,
@@ -312,7 +317,7 @@ impl ReaderApp {
                     } else if allow_large {
                         comic.read_interruptible_page(index, target, &cancel)
                     } else {
-                        comic.preload_page_raster(index, target)
+                        comic.interruptible_preload(index, target, &cancel)
                     }
                 })
             }),

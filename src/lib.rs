@@ -45,6 +45,8 @@ pub enum Error {
     DecoderReply,
     #[error("This page requires the large-image decoder.")]
     LargeImage,
+    #[error("Page preloading was cancelled.")]
+    PreloadCancelled,
     #[error("This comic changed while it was open.")]
     SourceChanged,
     #[error("Saved app data could not be read. It has been left untouched.")]

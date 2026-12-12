@@ -17,6 +17,12 @@
   <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="1.0.12" date="2026-12-11">
+      <description>
+        <p>Jumping ahead can now interrupt a regular page loading in the background. If you turn to the page already loading, Reader lets it finish.</p>
+        <p>Reader uses less memory when shrinking large RGB and grayscale JPEG or WebP pages.</p>
+      </description>
+    </release>
     <release version="1.0.11" date="2026-12-11">
       <description><p>Reader can interrupt a large preload to show the page you selected. Large static, noninterlaced PNGs use less memory.</p></description>
     </release>

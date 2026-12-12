@@ -62,25 +62,7 @@ pub(super) fn decode(
             }
             samples = &reduced;
         }
-        if samples.len() != width * channels {
-            return Err(Error::Image);
-        }
-        if color == ColorType::Rgba {
-            dest.copy_from_slice(samples);
-        } else {
-            for (input, pixel) in samples
-                .chunks_exact(channels)
-                .zip(dest.as_chunks_mut::<4>().0)
-            {
-                *pixel = match input {
-                    [l] => [*l, *l, *l, 255],
-                    [l, a] => [*l, *l, *l, *a],
-                    [r, g, b] => [*r, *g, *b, 255],
-                    _ => return Err(Error::Image),
-                };
-            }
-        }
-        Ok(())
+        super::expand_row(samples, channels, dest)
     })?;
     if reader.next_row().map_err(error)?.is_some() {
         return Err(Error::Image);

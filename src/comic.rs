@@ -1,6 +1,6 @@
 use crate::{
     Error, Result,
-    decoder::{LargePageCancel, Worker},
+    decoder::{PageCancel, Worker},
 };
 use image::RgbaImage;
 use rustix::{
@@ -93,14 +93,10 @@ enum Source {
     Folder {
         directory: File,
         pages: Vec<(OsString, FileStamp)>,
-        executable: PathBuf,
-        worker: Mutex<Option<Worker>>,
     },
     Archive {
         file: File,
         stamp: FileStamp,
-        executable: PathBuf,
-        worker: Mutex<Worker>,
     },
 }
 
@@ -139,6 +135,8 @@ pub struct Comic {
     supported_pages: Vec<usize>,
     skip_unsupported_media: bool,
     source: Source,
+    executable: PathBuf,
+    worker: Mutex<Option<Worker>>,
 }
 
 pub(crate) fn default_decoder() -> Result<PathBuf> {
@@ -208,7 +206,7 @@ impl Comic {
 
     fn from_file(path: PathBuf, file: File, executable: &Path) -> Result<Self> {
         let metadata = file.metadata()?;
-        let (source, media) = if metadata.is_dir() {
+        let (source, media, worker) = if metadata.is_dir() {
             let mut pages = Vec::new();
             let entries = Dir::read_from(&file).map_err(io::Error::from)?;
             for (count, entry) in entries.enumerate() {
@@ -241,25 +239,16 @@ impl Comic {
                 Source::Folder {
                     directory: file,
                     pages,
-                    executable: executable.to_path_buf(),
-                    worker: Mutex::new(None),
                 },
                 media,
+                None,
             )
         } else if metadata.is_file() && archive_path(&path) {
             let stamp = FileStamp::new(&metadata);
             let mut worker = Worker::start(executable)?;
             let media = worker.open_archive(&file);
             stamp.verify(&file)?;
-            (
-                Source::Archive {
-                    file,
-                    stamp,
-                    executable: executable.to_path_buf(),
-                    worker: Mutex::new(worker),
-                },
-                media?,
-            )
+            (Source::Archive { file, stamp }, media?, Some(worker))
         } else {
             return Err(Error::Unsupported);
         };
@@ -277,6 +266,8 @@ impl Comic {
             supported_pages,
             skip_unsupported_media: true,
             source,
+            executable: executable.to_path_buf(),
+            worker: Mutex::new(worker),
         })
     }
 
@@ -358,6 +349,17 @@ impl Comic {
         self.render_page(index, target, PageRead::Background, None)
     }
 
+    /// Let Reader interrupt this background request without affecting the
+    /// next page. A cancelled preload is neither a page error nor a size probe.
+    pub fn interruptible_preload(
+        &self,
+        index: usize,
+        target: RasterTarget,
+        cancel: &PageCancel,
+    ) -> Result<PageRaster> {
+        self.render_page(index, target, PageRead::Background, Some(cancel))
+    }
+
     pub fn read_page(&self, index: usize) -> Result<RgbaImage> {
         self.read_page_fitted(index, [MAX_RASTER_SIDE; 2])
             .map(|page| page.pixels)
@@ -376,12 +378,12 @@ impl Comic {
     }
 
     /// A cancelled large decode returns LargeImage so Reader can defer it.
-    /// Ordinary pages always finish on the shared regular worker.
+    /// Foreground reads on the shared worker are never interrupted.
     pub fn read_interruptible_page(
         &self,
         index: usize,
         target: RasterTarget,
-        cancel: &LargePageCancel,
+        cancel: &PageCancel,
     ) -> Result<PageRaster> {
         self.render_page(index, target, PageRead::Read, Some(cancel))
     }
@@ -391,7 +393,7 @@ impl Comic {
         index: usize,
         target: RasterTarget,
         mode: PageRead,
-        cancel: Option<&LargePageCancel>,
+        cancel: Option<&PageCancel>,
     ) -> Result<PageRaster> {
         if index >= self.page_count() {
             return Err(Error::Empty);
@@ -403,76 +405,62 @@ impl Comic {
         if !self.media[index] {
             return Err(Error::UnsupportedPage);
         }
-        match &self.source {
-            Source::Folder {
-                directory,
-                pages,
-                executable,
-                worker,
-            } => {
+        let folder_page;
+        let (file, stamp) = match &self.source {
+            Source::Folder { directory, pages } => {
                 let (name, stamp) = &pages[index];
-                let file = match open_at(directory, Path::new(name), FILE_FLAGS) {
+                folder_page = match open_at(directory, Path::new(name), FILE_FLAGS) {
                     Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                         return Err(Error::SourceChanged);
                     }
                     result => result?,
                 };
-                if !file.metadata()?.is_file() {
+                if !folder_page.metadata()?.is_file() {
                     return Err(Error::UnsafePath);
                 }
-                let mut worker = worker.lock().map_err(|_| Error::Worker)?;
-                stamp.verify(&file)?;
-                if mode == PageRead::Retry {
-                    *worker = None;
-                }
-                if worker.is_none() {
-                    *worker = Some(Worker::start(executable)?);
-                }
-                let result = worker
-                    .as_mut()
-                    .ok_or(Error::Worker)?
-                    .image_file(&file, target);
-                if matches!(result, Err(Error::DecoderReply)) {
-                    *worker = None;
-                }
-                let result = if mode == PageRead::Background {
-                    result
-                } else {
-                    Worker::retry_large(result, executable, cancel, |decoder| {
-                        stamp.verify(&file)?;
-                        decoder.image_file(&file, target)
-                    })
-                };
-                stamp.verify(&file)?;
-                result
+                (&folder_page, *stamp)
             }
-            Source::Archive {
-                file,
-                stamp,
-                executable,
-                worker,
-            } => {
-                let mut worker = worker.lock().map_err(|_| Error::Worker)?;
-                stamp.verify(file)?;
-                if mode == PageRead::Retry {
-                    let mut replacement = Worker::start(executable)?;
-                    self.load_archive(&mut replacement, file, *stamp)?;
-                    *worker = replacement;
-                }
-                let result = worker.archive_page(index, target);
-                let result = if mode == PageRead::Background {
-                    result
-                } else {
-                    Worker::retry_large(result, executable, cancel, |decoder| {
-                        stamp.verify(file)?;
-                        self.load_archive(decoder, file, *stamp)?;
-                        decoder.archive_page(index, target)
-                    })
-                };
-                stamp.verify(file)?;
-                result
+            Source::Archive { file, stamp } => (file, *stamp),
+        };
+        let archive = matches!(self.source, Source::Archive { .. });
+        let mut worker = self.worker.lock().map_err(|_| Error::Worker)?;
+        stamp.verify(file)?;
+        // A cancelled preload discards its worker. Rebuild the archive index
+        // from the original descriptor and check it before using page indices.
+        if worker.is_none() || mode == PageRead::Retry {
+            let mut replacement = Worker::start(&self.executable)?;
+            if archive {
+                self.load_archive(&mut replacement, file, stamp)?;
             }
+            *worker = Some(replacement);
         }
+        let read = |decoder: &mut Worker| {
+            if archive {
+                decoder.archive_page(index, target)
+            } else {
+                decoder.image_file(file, target)
+            }
+        };
+        let result = match (mode, cancel) {
+            (PageRead::Background, Some(cancel)) => cancel.preload(&mut worker, read),
+            _ => read(worker.as_mut().ok_or(Error::Worker)?),
+        };
+        if !archive && matches!(result, Err(Error::DecoderReply)) {
+            *worker = None;
+        }
+        let result = if mode == PageRead::Background {
+            result
+        } else {
+            Worker::retry_large(result, &self.executable, cancel, |decoder| {
+                stamp.verify(file)?;
+                if archive {
+                    self.load_archive(decoder, file, stamp)?;
+                }
+                read(decoder)
+            })
+        };
+        stamp.verify(file)?;
+        result
     }
 
     fn load_archive(&self, worker: &mut Worker, file: &File, stamp: FileStamp) -> Result<()> {

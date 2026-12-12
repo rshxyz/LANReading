@@ -5,7 +5,7 @@ use image::{
 use lanreading::{
     APP_ID, Error,
     comic::{Comic, MAX_ARCHIVE_ENTRIES, MAX_PAGE_BYTES, RasterTarget, Scaler},
-    decoder::{DecoderLimit, LargePageCancel},
+    decoder::{DecoderLimit, PageCancel},
     library::{Sort, browse_directory, scan, sort},
     reading::Position,
     state::{self, LibraryIndex, ReadingProgress},
@@ -492,6 +492,87 @@ fn rejects_zip_page_bytes_with_a_bad_checksum() {
 }
 
 #[test]
+fn cancelling_before_or_after_a_preload_leaves_the_worker_usable() {
+    let root = tempfile::tempdir().expect("test folder");
+    let path = root.path().join("comic.cbz");
+    let page = png(3, 4, [1, 2, 3, 255]);
+    archive(&path, &[("1.png", &page), ("2.png", &page)]);
+    let comic = open(&path).expect("open test comic");
+    let target = RasterTarget::Fit([16; 2]);
+    let early = PageCancel::default();
+    early.cancel();
+    assert!(matches!(
+        comic.interruptible_preload(0, target, &early),
+        Err(Error::PreloadCancelled)
+    ));
+    let late = PageCancel::default();
+    let first = comic
+        .interruptible_preload(0, target, &late)
+        .expect("preload");
+    late.cancel();
+    assert_eq!(comic.read_page(1).expect("next page"), first.pixels);
+}
+
+#[test]
+fn interrupted_preloads_reopen_the_original_source_for_the_next_page() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::thread;
+    use std::time::Instant;
+
+    let root = tempfile::tempdir().expect("test folder");
+    let path = root.path().join("comic.cbz");
+    let folder = root.path().join("pages");
+    fs::create_dir(&folder).expect("image folder");
+    let first = png(3, 4, [1, 2, 3, 255]);
+    let second = png(7, 8, [4, 5, 6, 255]);
+    archive(&path, &[("1.png", &first), ("2.png", &second)]);
+    fs::write(folder.join("1.png"), &first).expect("first");
+    fs::write(folder.join("2.png"), &second).expect("second");
+
+    for (source, decoder_name, startup) in [
+        (
+            &path,
+            "archive-worker",
+            "dd bs=1 count=1 of=/dev/null status=none\nprintf '\\000\\002\\000\\000\\000\\001\\001'",
+        ),
+        (&folder, "folder-worker", ""),
+    ] {
+        // Signal after receiving a request so cancellation never depends on decode speed.
+        let fixture = root.path().join(decoder_name);
+        fs::write(&fixture, format!("#!/bin/sh\nset -eu\nprintf '\\000'\n{startup}\ndd bs=1 count=1 of=/dev/null status=none\n: > \"$0.ready\"\nexec sleep 30\n"))
+            .expect("write worker fixture");
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).expect("executable");
+        let comic = Comic::open_with_decoder(source, &fixture).expect("open comic");
+        let token = PageCancel::default();
+        thread::scope(|scope| {
+            let task =
+                scope.spawn(|| comic.interruptible_preload(0, RasterTarget::Fit([16; 2]), &token));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !fixture.with_extension("ready").exists() {
+                assert!(Instant::now() < deadline, "worker never received request");
+                thread::sleep(Duration::from_millis(5));
+            }
+            token.cancel();
+            token.cancel();
+            assert!(matches!(
+                task.join().expect("preload thread"),
+                Err(Error::PreloadCancelled)
+            ));
+        });
+        fs::remove_file(&fixture).expect("replace test worker");
+        symlink(decoder(), &fixture).expect("install real decoder");
+        assert_eq!(
+            comic.read_page(1).expect("jump past preload").dimensions(),
+            (7, 8)
+        );
+        assert_eq!(
+            comic.read_page(0).expect("return to preload").dimensions(),
+            (3, 4)
+        );
+    }
+}
+
+#[test]
 fn a_decoder_exit_can_be_retried_on_the_same_archive() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -695,7 +776,7 @@ fn large_images_return_a_bounded_raster_and_leave_the_next_page_readable() {
             comic.preload_page_raster(0, target),
             Err(Error::LargeImage)
         ));
-        let cancelled = LargePageCancel::default();
+        let cancelled = PageCancel::default();
         cancelled.cancel();
         assert!(matches!(
             comic.read_interruptible_page(0, target, &cancelled),
@@ -706,7 +787,7 @@ fn large_images_return_a_bounded_raster_and_leave_the_next_page_readable() {
             .expect("preload past the deferred page");
         assert_eq!(next.pixels.dimensions(), (3, 4));
         let page = comic
-            .read_interruptible_page(0, RasterTarget::Fit([256; 2]), &LargePageCancel::default())
+            .read_interruptible_page(0, RasterTarget::Fit([256; 2]), &PageCancel::default())
             .expect("decode large page after cancellation");
         assert_eq!(page.original, [width, height]);
         assert_eq!(page.pixels.dimensions(), (256, 128));

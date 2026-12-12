@@ -1164,6 +1164,7 @@ mod tests {
         );
         let (_reader_pending, rx) = std::sync::mpsc::channel();
         app.pages = Some(super::super::PageJob {
+            allow_large: true,
             cancel: Default::default(),
             generation: app.generation,
             index: 0,

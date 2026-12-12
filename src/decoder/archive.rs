@@ -2,12 +2,12 @@ use crate::{
     Error, Result,
     comic::{
         MAX_ARCHIVE_ENTRIES, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES, PageRaster, RasterTarget,
-        STANDARD_IMAGE_PIXELS, natural_cmp, scale_to_fit, visible_media,
+        STANDARD_IMAGE_PIXELS, fitted_dimensions, natural_cmp, scale_to_fit, visible_media,
     },
     decoder::{DecoderLimit, MAX_COMPRESSED_PAGE_BYTES},
 };
 use flate2::read::DeflateDecoder;
-use image::{ImageError, ImageFormat, ImageReader, error::LimitErrorKind};
+use image::{ColorType, DynamicImage, ImageError, ImageFormat, ImageReader, error::LimitErrorKind};
 use rawzip::{
     CompressionMethod, EntryFlags, FileReader, ZipArchive, ZipArchiveEntryWayfinder, ZipLocator,
 };
@@ -303,7 +303,6 @@ fn decode(bytes: Vec<u8>, target: RasterTarget, large: bool) -> Result<PageRaste
         limits.max_alloc = Some(LARGE_IMAGE_ALLOCATION);
     }
     let original = [width, height];
-    let bounds = target.bounds_for(original);
     if large
         && format == ImageFormat::Png
         && let Some(raster) = png_rows::decode(&bytes, original, target)?
@@ -321,17 +320,68 @@ fn decode(bytes: Vec<u8>, target: RasterTarget, large: bool) -> Result<PageRaste
         error => error,
     })?;
     drop(bytes);
-    let (pixels, downsampler) = scale_to_fit(
-        image.into_rgba8(),
-        bounds,
-        target.scaler_for(original),
-        large,
-    );
+    if [image.width(), image.height()] != original {
+        return Err(Error::Image);
+    }
+    rasterize(image, format, target, large)
+}
+
+fn rasterize(
+    image: DynamicImage,
+    format: ImageFormat,
+    target: RasterTarget,
+    large: bool,
+) -> Result<PageRaster> {
+    let original = [image.width(), image.height()];
+    let bounds = target.bounds_for(original);
+    let scaler = target.scaler_for(original);
+    // These codecs still decode a full frame. Feed it directly to the row
+    // resizer so a second source-sized RGBA buffer never overlaps it.
+    let (pixels, downsampler) = if large
+        && matches!(format, ImageFormat::Jpeg | ImageFormat::WebP)
+        && matches!(image.color(), ColorType::Rgb8 | ColorType::L8)
+        && (original[0] > bounds[0] || original[1] > bounds[1])
+    {
+        let channels = usize::from(image.color().channel_count());
+        let mut rows = image
+            .as_bytes()
+            .chunks_exact(original[0] as usize * channels);
+        let output = fitted_dimensions(original, bounds);
+        let pixels = scaler.resize_scanlines(original, output, |dest| {
+            expand_row(rows.next().ok_or(Error::Image)?, channels, dest)
+        })?;
+        (pixels, Some(scaler))
+    } else {
+        scale_to_fit(image.into_rgba8(), bounds, scaler, large)
+    };
     Ok(PageRaster {
         pixels,
         original,
         downsampler,
     })
+}
+
+fn expand_row(samples: &[u8], channels: usize, dest: &mut [u8]) -> Result<()> {
+    let (pixels, remainder) = dest.as_chunks_mut::<4>();
+    if !remainder.is_empty()
+        || !(1..=4).contains(&channels)
+        || samples.len() != pixels.len() * channels
+    {
+        return Err(Error::Image);
+    }
+    if channels == 4 {
+        dest.copy_from_slice(samples);
+        return Ok(());
+    }
+    for (input, pixel) in samples.chunks_exact(channels).zip(pixels) {
+        *pixel = match input {
+            [l] => [*l, *l, *l, 255],
+            [l, a] => [*l, *l, *l, *a],
+            [r, g, b] => [*r, *g, *b, 255],
+            _ => return Err(Error::Image),
+        };
+    }
+    Ok(())
 }
 
 fn image_error(error: ImageError) -> Error {
@@ -349,6 +399,51 @@ fn image_error(error: ImageError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comic::Scaler;
+
+    #[test]
+    fn large_jpeg_and_webp_rows_preserve_pixels_and_filter_labels() {
+        let sample = image::RgbaImage::from_fn(59, 83, |x, y| {
+            image::Rgba([x as u8 * 3, y as u8 * 2, (x ^ y) as u8, (x * y) as u8])
+        });
+        let source = DynamicImage::ImageRgba8(sample);
+        for (format, image) in [
+            (ImageFormat::Jpeg, DynamicImage::ImageRgb8(source.to_rgb8())),
+            (
+                ImageFormat::Jpeg,
+                DynamicImage::ImageLuma8(source.to_luma8()),
+            ),
+            (ImageFormat::WebP, DynamicImage::ImageRgb8(source.to_rgb8())),
+            (ImageFormat::WebP, source),
+        ] {
+            for scaler in Scaler::ALL {
+                for bounds in [[59, 83], [58, 82], [19, 25], [1, 1]] {
+                    let target = RasterTarget::Viewport {
+                        bounds,
+                        max_side: 8192,
+                        scaler,
+                    };
+                    let page = rasterize(image.clone(), format, target, true).expect("rasterize");
+                    let (reference, filter) = scale_to_fit(image.to_rgba8(), bounds, scaler, true);
+                    assert_eq!(page.original, [59, 83]);
+                    assert_eq!(page.downsampler, filter);
+                    assert_eq!(page.pixels, reference, "{format:?} {scaler:?} {bounds:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reject_incomplete_or_extra_row_samples() {
+        for channels in 1..=4 {
+            for len in [2 * channels - 1, 2 * channels + 1] {
+                assert!(matches!(
+                    expand_row(&[0; 9][..len], channels, &mut [0; 8]),
+                    Err(Error::Image)
+                ));
+            }
+        }
+    }
 
     #[test]
     fn accepts_only_read_only_regular_file_descriptors() {

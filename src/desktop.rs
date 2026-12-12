@@ -22,7 +22,7 @@ use lanreading::{
     comic::{
         Comic, MAX_IMAGE_SIDE, MAX_RASTER_SIDE, PageRaster, RasterTarget, Scaler, fitted_dimensions,
     },
-    decoder::{DecoderLimit, LargePageCancel},
+    decoder::{DecoderLimit, PageCancel},
     library::{self, Entry, Folder, Scan, ScanScope, Sort},
     reading::Position,
     state::{self, LibraryIndex, ReadingProgress},
@@ -776,7 +776,8 @@ struct CachedCover {
 }
 
 struct PageJob {
-    cancel: Arc<LargePageCancel>,
+    allow_large: bool,
+    cancel: Arc<PageCancel>,
     generation: u64,
     index: usize,
     mode: CacheMode,
@@ -2061,7 +2062,7 @@ impl ReaderApp {
                 )
                 .clicked()
             {
-                self.cancel_large_page();
+                self.cancel_page_job();
                 self.benchmark.compare();
             }
         });
@@ -3130,7 +3131,7 @@ impl eframe::App for ReaderApp {
     }
 
     fn on_exit(&mut self) {
-        self.cancel_large_page();
+        self.cancel_page_job();
         if self.flush_progress().is_err() {
             eprintln!("Could not save reading positions.");
         }
