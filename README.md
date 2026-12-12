@@ -6,6 +6,8 @@ Open a CBZ or ZIP archive, or a folder of JPEG, PNG, WebP, or BMP pages.
 Simple, minimal, auditable, private, and security-minded.\
 Made by Codex in [Rust](https://rust-lang.org/), built on the work of [egui](https://github.com/emilk/egui), [wgpu](https://github.com/gfx-rs/wgpu), and the wider open-source community.
 
+[Download](https://github.com/rshxyz/LANReading/releases/latest) · [Installation](#install-the-flatpak) · [Settings](#settings) · [Security](#security-measures) · [Architecture](#architecture) · [Changelog](CHANGELOG.md)
+
 LANReading saves your preferences automatically. Saving your folder list and reading positions is optional.
 
 - **Library** finds archives and image folders in your library and its subfolders. Bundled fonts display Japanese and Korean filenames.
@@ -189,10 +191,25 @@ If deletion fails, LANReading keeps saving disabled for that file and retries on
 
 ## Security measures
 
-- **Flatpak** grants Wayland and graphics access. The default permissions exclude network access and user folders. Comics must be on read-only mounts. A per-file portal grant is insufficient. Saved folders reopen without following symlinks.
-- **Decoder workers** require Landlock ABI 6 and seccomp before accepting a file. Seccomp blocks opening files and creating sockets. It rejects `PROT_EXEC` in `mmap` and `mprotect`. The app and workers disable core dumps.
-- **ZIP and CBZ** pages load in memory. Workers reject unsafe paths, symlinks and duplicate names. They check headers, sizes and CRCs as each page loads.
-- **Storage** — Preferences are saved automatically. Saving library folders and reading positions is optional and disabled by default. All saved data is stored locally in unencrypted JSON files with access restricted to your Linux account.
+LANReading treats comics and images as untrusted input.
+
+| Component | Access and responsibilities |
+| --- | --- |
+| Flatpak | Allows Wayland and graphics access. Network access is disabled. No library folders are shared by default. |
+| Main application | Can read files throughout each shared folder, even if they never appear in your library. Share only your comics folder as read-only (`:ro`). |
+| Decoder workers | Receive individual read-only files from the app. They parse archives and decode pages without permission to open other files or create sockets. |
+| Storage | Preferences are saved automatically. Saving library folders and reading positions is optional and disabled by default. [Saved data](#data-stored-on-disk) stays in local, unencrypted JSON files with access restricted to your Linux account. |
+| Host system | LANReading relies on the Linux kernel, desktop, graphics drivers, Flatpak runtime and host memory allocator. |
+
+LANReading requires a read-only mount for comics. A per-file portal grant is insufficient. Saved folders reopen without following symlinks.
+
+Workers require Landlock ABI 6 and seccomp before accepting a file. Seccomp rejects `PROT_EXEC` in `mmap` and `mprotect`. The app and workers disable core dumps.
+
+ZIP and CBZ pages load in memory. Workers reject unsafe paths, symlinks and duplicate names. They check headers, sizes and CRCs as each page loads.
+
+The project has not published an independent security audit.
+
+### Resource limits
 
 | Limit | Regular worker | Temporary large worker |
 | --- | ---: | ---: |
@@ -248,6 +265,22 @@ Workers accept only read-only regular files passed over a Unix socket. They pars
 The decoder inherits `LD_PRELOAD` when set. The Flatpak disables Mesa’s shader disk cache. LANReading omits Linux AT-SPI screen-reader integration.
 
 [Library](src/library.rs) · [Comic loader](src/comic.rs) · [Storage](src/state.rs)
+
+## Dependencies
+
+| Component | Rust crates | Purpose |
+| --- | --- | --- |
+| Interface | `eframe`, `egui` | Manage the Wayland window and draw the interface |
+| Rendering | `wgpu` | Display pages and the interface using Vulkan |
+| Images | `image`, `png` | Decode and resize pages, including row-by-row decoding for large, noninterlaced static PNGs |
+| Archives | `rawzip`, `flate2` | Read CBZ and ZIP entries and decompress Deflate data in memory |
+| Sandbox | `landlock`, `seccompiler` | Restrict decoder access to files, networks and system calls |
+| Linux | `rustix`, `libc` | Pass file descriptors between processes and enforce resource limits |
+| Storage | `serde`, `serde_json`, `tempfile` | Read and write JSON and replace saved files atomically |
+| Errors | `thiserror` | Define application errors and their messages |
+
+`eframe` brings in `egui`. Tests use `zip` to create sample archives.
+See [Cargo.toml](Cargo.toml) for direct dependencies and [Cargo.lock](Cargo.lock) for exact versions.
 
 ## Developer launch options
 
