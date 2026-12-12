@@ -189,7 +189,7 @@ If deletion fails, LANReading keeps saving disabled for that file and retries on
 - **Flatpak** grants Wayland and graphics access. The default permissions exclude network access and user folders. Comics must be on read-only mounts. A per-file portal grant is insufficient. Saved folders reopen without following symlinks.
 - **Decoder workers** require Landlock ABI 6 and seccomp before accepting a file. Seccomp blocks opening files and creating sockets. It rejects `PROT_EXEC` in `mmap` and `mprotect`. The app and workers disable core dumps.
 - **ZIP and CBZ** pages load in memory. Workers reject unsafe paths, symlinks and duplicate names. They check headers, sizes and CRCs as each page loads.
-- **Storage** uses unencrypted JSON files with access restricted to your Linux account. [Checks across windows](#how-saves-work-across-windows) help prevent an old save from bringing back erased reading positions.
+- **Storage** — Preferences are saved automatically. Saving library folders and reading positions is optional and disabled by default. All saved data is stored locally in unencrypted JSON files with access restricted to your Linux account.
 
 | Limit | Regular worker | Temporary large worker |
 | --- | ---: | ---: |
