@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.13
+
+- List added library folders before subfolders in Browse and Startup folder. A subfolder added as a library appears once, with the other libraries.
+- Load oversized covers one at a time in the visible thumbnail grid. Scrolling away or opening a comic interrupts the decode.
+
 ## 1.0.12
 
 - Interrupt regular background page loads when jumping to an uncached page. Keep a preload running when you turn to that page.

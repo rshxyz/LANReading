@@ -767,6 +767,13 @@ fn large_images_return_a_bounded_raster_and_leave_the_next_page_readable() {
     for source in [&folder, &path] {
         let comic = open(source).expect("open comic");
         assert!(matches!(comic.read_cover(), Err(Error::LargeImage)));
+        let cover = comic
+            .read_visible_cover(&PageCancel::default())
+            .expect("decode visible oversized cover");
+        assert_eq!(cover.original, [width, height]);
+        assert_eq!(cover.pixels.dimensions(), (192, 96));
+        assert_eq!(cover.downsampler, Some(Scaler::Triangle));
+        assert!(matches!(comic.read_cover(), Err(Error::LargeImage)));
         let target = RasterTarget::Viewport {
             bounds: [1920, 1080],
             max_side: 8192,

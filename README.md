@@ -54,7 +54,7 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 No folders are shared by default. Replace `$HOME/Comics` with your comics folder.
 
 ```sh
-flatpak install --user --bundle ./LANReading-1.0.12-x86_64.flatpak
+flatpak install --user --bundle ./LANReading-1.0.13-x86_64.flatpak
 flatpak override --user --filesystem="$HOME/Comics:ro" org.local.LANReading
 ```
 
@@ -67,6 +67,7 @@ Open LANReading and choose **Add library folder → Locations**. Select the fold
 - **Reader** starts at 100% zoom with the defaults you chose in Settings. Toolbar changes to zoom, fit and downsampler last for this session. Reopening a comic in the same window resumes reading.
 - If the decoder stops, **Retry page** starts a fresh decoder. If a page read detects a change to the source, **Reopen comic** keeps your place and zoom.
 - **Library** and **Benchmark Library** share the current search and folder filter. Search starts blank after a restart.
+- **Browse** and **Startup folder** list **All folders** first, then the libraries you added, then their subfolders. Each group sorts by name.
 - **Benchmark Reader** keeps its place and zoom when you switch views.
 - To open a comic at launch, pass its path after `flatpak run org.local.LANReading//stable`. For cache flags and diagnostic commands, see [Developer launch options](#developer-launch-options).
 
@@ -96,7 +97,7 @@ LANReading saves changes made in Settings automatically.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Enable thumbnail view | Off | Adds a cover grid. Visible pages take priority over loading covers. Covers above 33,554,432 pixels show a placeholder. You can still open the comic. |
+| Enable thumbnail view | Off | Adds a cover grid. Oversized covers load one at a time while visible. Opening a comic interrupts that work. |
 | Save library folders to disk | Off | Saves the paths of your library folders and lets you choose a startup folder. |
 | Save reading positions to disk | Off | Saves full comic paths and reading positions across launches, even if saving library folders is off. |
 | Show full file path in Reader | Off | Shows the path in the filename bar. Reader errors show the affected path even when this is off. |
@@ -262,7 +263,8 @@ Workers accept only read-only regular files passed over a Unix socket. They pars
 | [Large pages](src/decoder.rs) | Each app instance decodes one large page at a time. Large-page preloading extends one page or spread in each direction. |
 | [PNG](src/decoder/archive/png_rows.rs) | Large static, noninterlaced images decode row by row. |
 | [JPEG and WebP](src/decoder/archive.rs) | Workers decode the full image. When shrinking large RGB or grayscale pages, they convert rows individually to avoid a second full-size copy. |
-| [Covers](src/desktop.rs) | Library and Benchmark Library share up to 300 covers, each at most 192 px per side. Regular workers load covers while you read or the window is covered. A visible page takes priority after the current cover. |
+| [Covers](src/desktop.rs) | Library and Benchmark Library share up to 300 covers, each at most 192 px per side. Regular covers preload in batches of 10, including while you read. |
+| Oversized covers | Above 33,554,432 source pixels, only covers visible in the grid can use the large decoder. Scrolling a cover out of view or leaving the grid cancels its decode. Returning to it retries the load. |
 
 The decoder inherits `LD_PRELOAD` when set. The Flatpak disables Mesa’s shader disk cache. LANReading omits Linux AT-SPI screen-reader integration.
 

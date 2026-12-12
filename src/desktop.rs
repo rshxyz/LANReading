@@ -770,9 +770,65 @@ fn cover_order<'a>(entries: &[&'a Entry], visible: Range<usize>) -> Vec<&'a Entr
     order
 }
 
+enum CoverImage {
+    Ready(TextureHandle),
+    NeedsLargeDecoder,
+    Failed,
+}
+
+impl CoverImage {
+    fn from_result(ctx: &egui::Context, result: Result<PageImage>) -> Self {
+        match result {
+            Ok(image) => {
+                Self::Ready(ctx.load_texture("cover preview", image.pixels, TextureOptions::LINEAR))
+            }
+            Err(Error::LargeImage) => Self::NeedsLargeDecoder,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
 struct CachedCover {
-    texture: Option<TextureHandle>,
+    image: CoverImage,
     last_used: u64,
+}
+
+impl CachedCover {
+    fn texture(&self) -> Option<&TextureHandle> {
+        match &self.image {
+            CoverImage::Ready(texture) => Some(texture),
+            _ => None,
+        }
+    }
+}
+
+struct LargeCoverJob {
+    path: PathBuf,
+    cancel: Arc<PageCancel>,
+    job: Job<Result<PageImage>>,
+}
+
+impl LargeCoverJob {
+    fn start(ctx: &egui::Context, entry: Entry) -> Self {
+        let cancel = Arc::new(PageCancel::default());
+        let token = cancel.clone();
+        Self {
+            path: entry.path.clone(),
+            cancel,
+            job: Job::start(ctx, move || {
+                entry
+                    .open()?
+                    .read_visible_cover(&token)
+                    .map(texture_from_raster)
+            }),
+        }
+    }
+}
+
+impl Drop for LargeCoverJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 struct PageJob {
@@ -868,6 +924,7 @@ pub struct ReaderApp {
     covers: BTreeMap<PathBuf, CachedCover>,
     cover_targets: Vec<Entry>,
     cover_job: Option<CoverJob>,
+    large_cover: Option<LargeCoverJob>,
     entries: Vec<Entry>,
     roots: Vec<PathBuf>,
     snapshots: BTreeMap<PathBuf, Scan>,
@@ -1058,6 +1115,7 @@ impl ReaderApp {
             covers: BTreeMap::new(),
             cover_targets: Vec::new(),
             cover_job: None,
+            large_cover: None,
             entries: Vec::new(),
             roots,
             snapshots: BTreeMap::new(),
@@ -1193,6 +1251,7 @@ impl ReaderApp {
             },
             Pick::Benchmark | Pick::BenchmarkFolder => {
                 if !self.benchmark.settings.disabled {
+                    self.stop_cover_batch();
                     self.benchmark.load(
                         ctx,
                         OpenSource::Selected(path),
@@ -1271,7 +1330,7 @@ impl ReaderApp {
             .map(|entry| (&entry.path, entry))
             .collect();
         self.covers.retain(|path, cover| {
-            cover.texture.is_some()
+            cover.texture().is_some()
                 && previous
                     .get(path)
                     .zip(current.get(path))
@@ -1426,6 +1485,17 @@ impl ReaderApp {
     }
 
     fn stop_cover_batch(&self) {
+        self.cancel_large_cover();
+        self.stop_regular_covers();
+    }
+
+    fn cancel_large_cover(&self) {
+        if let Some(active) = &self.large_cover {
+            active.cancel.cancel();
+        }
+    }
+
+    fn stop_regular_covers(&self) {
         if let Some(job) = &self.cover_job {
             job.stop();
         }
@@ -1594,6 +1664,19 @@ impl ReaderApp {
     }
 
     fn poll_covers(&mut self, ctx: &egui::Context) {
+        if let Some(active) = &self.large_cover
+            && let Some(result) = active.job.ready()
+        {
+            // Cancelled or evicted covers must not replace newer cache entries.
+            if !active.cancel.is_cancelled()
+                && let Some(cover) = self.covers.get_mut(&active.path)
+                && matches!(cover.image, CoverImage::NeedsLargeDecoder)
+            {
+                cover.image = CoverImage::from_result(ctx, result.flatten());
+                cover.last_used = ctx.cumulative_frame_nr();
+            }
+            self.large_cover = None;
+        }
         while let Some(job) = &self.cover_job {
             let (generation, path, image) = match job.results.try_recv() {
                 Ok(cover) => cover,
@@ -1624,16 +1707,37 @@ impl ReaderApp {
                     self.covers.remove(&oldest);
                 }
             }
-            let texture = image.ok().map(|cover| {
-                ctx.load_texture("cover preview", cover.pixels, TextureOptions::LINEAR)
-            });
             self.covers.insert(
                 path,
                 CachedCover {
-                    texture,
+                    image: CoverImage::from_result(ctx, image),
                     last_used: ctx.cumulative_frame_nr(),
                 },
             );
+        }
+    }
+
+    fn update_large_cover(&mut self, ctx: &egui::Context, visible_count: usize) {
+        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            self.cancel_large_cover();
+            return;
+        }
+        // cover_order puts the visible cells first. Never promote nearby
+        // preloads to the large decoder, even if their size is already known.
+        let visible = &self.cover_targets[..visible_count.min(self.cover_targets.len())];
+        if let Some(active) = &self.large_cover {
+            if !visible.iter().any(|entry| entry.path == active.path) {
+                active.cancel.cancel();
+            }
+            // Wait for cancellation to finish before starting another job.
+            return;
+        }
+        if let Some(entry) = visible.iter().find(|entry| {
+            self.covers
+                .get(&entry.path)
+                .is_some_and(|cover| matches!(cover.image, CoverImage::NeedsLargeDecoder))
+        }) {
+            self.large_cover = Some(LargeCoverJob::start(ctx, entry.clone()));
         }
     }
 
@@ -1655,6 +1759,9 @@ impl ReaderApp {
     }
 
     fn advance_covers(&mut self, ctx: &egui::Context) {
+        if !self.library_browser_active() || ctx.input(|i| i.viewport().visible() == Some(false)) {
+            self.cancel_large_cover();
+        }
         self.poll_covers(ctx);
         if !self.thumbnail_view_enabled || self.foreground_decode_pending() {
             self.stop_cover_batch();
@@ -2063,6 +2170,7 @@ impl ReaderApp {
                 .clicked()
             {
                 self.cancel_page_job();
+                self.stop_cover_batch();
                 self.benchmark.compare();
             }
         });
@@ -2244,6 +2352,7 @@ impl ReaderApp {
         if !self.thumbnail_view_enabled {
             return;
         }
+        let visible_count = items.visible_covers.len();
         let candidates = cover_order(&filtered, items.visible_covers);
         if !candidates
             .iter()
@@ -2251,7 +2360,7 @@ impl ReaderApp {
             .eq(self.cover_targets.iter().map(|entry| &entry.path))
         {
             self.cover_targets = candidates.into_iter().cloned().collect();
-            self.stop_cover_batch();
+            self.stop_regular_covers();
             let frame = ui.ctx().cumulative_frame_nr();
             for entry in &self.cover_targets {
                 if let Some(cover) = self.covers.get_mut(&entry.path) {
@@ -2260,6 +2369,7 @@ impl ReaderApp {
             }
             ui.ctx().request_repaint();
         }
+        self.update_large_cover(ui.ctx(), visible_count);
     }
 
     fn set_library_sort(&mut self, sort: Sort) {
@@ -2620,7 +2730,7 @@ impl ReaderApp {
             ui.add_space(6.0);
             let mut thumbnails = self.thumbnail_view_enabled;
             if ui.checkbox(&mut thumbnails, "Enable thumbnail view")
-                .on_hover_text(format!("Preload covers and keep up to {COVER_CACHE_LIMIT} thumbnails in memory for this session."))
+                .on_hover_text(format!("Keep up to {COVER_CACHE_LIMIT} thumbnails in memory. Oversized covers load one at a time while visible."))
                 .changed() && let Err(error) = self.toggle_thumbnail_view(thumbnails) {
                 self.report(error);
             }
@@ -3097,6 +3207,7 @@ impl eframe::App for ReaderApp {
         });
         if let Some(path) = path {
             if self.benchmark.is_open() {
+                self.stop_cover_batch();
                 self.benchmark
                     .load(ctx, OpenSource::Selected(path), self.skip_unsupported_media);
             } else {

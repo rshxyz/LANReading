@@ -17,6 +17,12 @@
   <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="1.0.13" date="2026-12-12">
+      <description>
+        <p>Browse and Startup folder now list the libraries you added before their subfolders.</p>
+        <p>Oversized covers load one at a time while visible. Opening a comic interrupts the cover decode.</p>
+      </description>
+    </release>
     <release version="1.0.12" date="2026-12-11">
       <description>
         <p>Jumping ahead can now interrupt a regular page loading in the background. If you turn to the page already loading, Reader lets it finish.</p>

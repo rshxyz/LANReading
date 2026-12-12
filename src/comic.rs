@@ -86,6 +86,7 @@ enum PageRead {
     Read,
     Retry,
     Background,
+    VisibleCover,
 }
 
 #[derive(Debug)]
@@ -343,6 +344,17 @@ impl Comic {
         )
     }
 
+    /// Retry a visible cover with the same size checks as Reader. Both the
+    /// regular probe and the temporary large decoder can be interrupted.
+    pub fn read_visible_cover(&self, cancel: &PageCancel) -> Result<PageRaster> {
+        self.render_page(
+            self.index_for_saved_page(0),
+            RasterTarget::Fit([COVER_SIDE; 2]),
+            PageRead::VisibleCover,
+            Some(cancel),
+        )
+    }
+
     /// Background requests stop at the regular worker's size check. Reader
     /// can retry a deferred page with read_page_raster when it becomes visible.
     pub fn preload_page_raster(&self, index: usize, target: RasterTarget) -> Result<PageRaster> {
@@ -442,7 +454,9 @@ impl Comic {
             }
         };
         let result = match (mode, cancel) {
-            (PageRead::Background, Some(cancel)) => cancel.preload(&mut worker, read),
+            (PageRead::Background | PageRead::VisibleCover, Some(cancel)) => {
+                cancel.preload(&mut worker, read)
+            }
             _ => read(worker.as_mut().ok_or(Error::Worker)?),
         };
         if !archive && matches!(result, Err(Error::DecoderReply)) {

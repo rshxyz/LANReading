@@ -120,6 +120,8 @@ impl ReaderApp {
     pub(super) fn set_library_view(&mut self, ctx: &egui::Context, show: bool) {
         if show {
             self.cancel_page_job();
+        } else {
+            self.cancel_large_cover();
         }
         let leaving_benchmark = self.benchmark.is_open();
         if leaving_benchmark {

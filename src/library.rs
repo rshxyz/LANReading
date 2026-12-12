@@ -81,6 +81,7 @@ pub struct Folder {
     pub path: PathBuf,
     pub label: String,
     pub comic_count: usize,
+    is_library_root: bool,
 }
 
 #[derive(Clone, Default)]
@@ -130,10 +131,16 @@ impl Scan {
         let mut seen = HashSet::new();
         self.entries.retain(|entry| seen.insert(entry.path.clone()));
         seen.clear();
+        // Sort before deduplication so a separately added subfolder keeps
+        // its own library label even when its parent was scanned first.
+        self.folders.sort_by(|a, b| {
+            b.is_library_root
+                .cmp(&a.is_library_root)
+                .then_with(|| natural_cmp(&a.label, &b.label))
+                .then_with(|| a.path.cmp(&b.path))
+        });
         self.folders
             .retain(|folder| seen.insert(folder.path.clone()));
-        self.folders
-            .sort_by(|a, b| natural_cmp(&a.label, &b.label).then_with(|| a.path.cmp(&b.path)));
         let mut counts = BTreeMap::new();
         for entry in &self.entries {
             for folder in entry.path.ancestors() {
@@ -363,6 +370,7 @@ fn walk(
         path: path.to_path_buf(),
         label: folder_label(path, root),
         comic_count: 0,
+        is_library_root: path == root,
     });
     let mut image_bytes = 0u64;
     let mut image_modified = None;

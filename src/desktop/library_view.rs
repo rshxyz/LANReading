@@ -316,13 +316,11 @@ impl ReaderApp {
                 TILE_HEIGHT,
                 entries.len().div_ceil(columns),
                 |ui, rows| {
-                    items.visible_covers = (rows.start * columns).min(entries.len())
-                        ..(rows.end * columns).min(entries.len());
                     for row in rows {
                         let start = row * columns;
                         let end = (start + columns).min(entries.len());
                         ui.horizontal(|ui| {
-                            for &entry in &entries[start..end] {
+                            for (offset, &entry) in entries[start..end].iter().enumerate() {
                                 ui.push_id(&entry.path, |ui| {
                                     let (rect, response) = ui.allocate_exact_size(
                                         Vec2::new(tile_width, TILE_HEIGHT),
@@ -339,6 +337,13 @@ impl ReaderApp {
                                         rect.min + Vec2::splat(8.0),
                                         pos2(rect.right() - 8.0, caption_top),
                                     );
+                                    // show_rows also lays out an extra offscreen row.
+                                    if ui.is_rect_visible(cover) {
+                                        if items.visible_covers.is_empty() {
+                                            items.visible_covers.start = start + offset;
+                                        }
+                                        items.visible_covers.end = start + offset + 1;
+                                    }
                                     self.paint_cover(ui, entry, cover);
                                     let caption = Rect::from_min_max(
                                         pos2(cover.left(), caption_top),
@@ -377,11 +382,7 @@ impl ReaderApp {
     }
 
     fn paint_cover(&self, ui: &egui::Ui, entry: &Entry, area: Rect) {
-        let Some(texture) = self
-            .covers
-            .get(&entry.path)
-            .and_then(|cover| cover.texture.as_ref())
-        else {
+        let Some(texture) = self.covers.get(&entry.path).and_then(CachedCover::texture) else {
             let size = Vec2::new(area.width().min(area.height() * 0.68), area.height());
             ui.painter().rect_filled(
                 Rect::from_center_size(area.center(), size),
@@ -479,6 +480,59 @@ mod tests {
         for (timestamp, expected) in cases {
             assert_eq!(modified_label(timestamp), expected);
         }
+    }
+
+    #[test]
+    fn visible_covers_include_partial_rows_but_exclude_offscreen_rows() {
+        let directory = tempfile::tempdir().expect("temporary library");
+        for n in 0..16 {
+            std::fs::write(directory.path().join(format!("{n}.cbz")), []).expect("fixture");
+        }
+        let scan = library::scan(&[directory.path().to_owned()]).expect("index fixtures");
+        let entries: Vec<_> = scan.entries.iter().collect();
+        let ctx = egui::Context::default();
+        let app = ReaderApp::with_storage(&ctx, None, None, None);
+        let render = |scroll| {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(300.0, 240.0));
+            let mut events = vec![egui::Event::PointerMoved(screen.center())];
+            if scroll {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -600.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut visible = 0..0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    CentralPanel::default().show(ui, |ui| {
+                        visible = app.library_grid(ui, &entries, 280.0).visible_covers;
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            visible
+        };
+        render(false);
+        assert_eq!(
+            render(false),
+            0..4,
+            "two columns, second row partly visible"
+        );
+        render(true);
+        for _ in 0..16 {
+            if render(false).start >= 4 {
+                return;
+            }
+        }
+        panic!("scrolling should move both initial rows out of view");
     }
 
     #[test]

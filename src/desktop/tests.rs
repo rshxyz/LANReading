@@ -699,8 +699,7 @@ fn library_list_columns_and_thumbnail_rows_are_configurable() {
     }
     let cover_path = app.entries[0].path.clone();
     let cover = app.covers[&cover_path]
-        .texture
-        .as_ref()
+        .texture()
         .expect("cover is ready in List");
     assert_eq!(cover.size(), [12, 18]);
     let cover_id = cover.id();
@@ -724,10 +723,7 @@ fn library_list_columns_and_thumbnail_rows_are_configurable() {
         labels = render(&mut app, None);
         assert!(app.cover_job.is_none());
         assert_eq!(
-            app.covers[&cover_path]
-                .texture
-                .as_ref()
-                .map(TextureHandle::id),
+            app.covers[&cover_path].texture().map(TextureHandle::id),
             Some(cover_id)
         );
     }
@@ -736,10 +732,7 @@ fn library_list_columns_and_thumbnail_rows_are_configurable() {
     app.advance_covers(&ctx);
     assert!(app.cover_job.is_none());
     assert_eq!(
-        app.covers[&cover_path]
-            .texture
-            .as_ref()
-            .map(TextureHandle::id),
+        app.covers[&cover_path].texture().map(TextureHandle::id),
         Some(cover_id),
     );
     app.set_library_view(&ctx, true);
@@ -764,10 +757,7 @@ fn library_list_columns_and_thumbnail_rows_are_configurable() {
         ))
         .expect("finish a cover while Reader is open");
     app.advance_covers(&ctx);
-    let texture = app.covers[&cover_path]
-        .texture
-        .as_ref()
-        .expect("ready cover");
+    let texture = app.covers[&cover_path].texture().expect("ready cover");
     assert_eq!(texture.size(), [18, 24]);
     app.toggle_thumbnail_view(false)
         .expect("disable thumbnail view");
@@ -848,6 +838,45 @@ fn finish_library_scan(ctx: &egui::Context, app: &mut ReaderApp) {
 }
 
 #[test]
+fn folder_menus_list_added_libraries_before_image_folders() {
+    let ctx = egui::Context::default();
+    let temporary = tempfile::tempdir().expect("library fixtures");
+    let comics = temporary.path().join("Comics");
+    let manga = temporary.path().join("Manga");
+    let nested = comics.join("Series 10");
+    for folder in [&nested, &comics.join("Series 2"), &manga] {
+        std::fs::create_dir_all(folder).expect("create image folder");
+        std::fs::write(folder.join("1.png"), []).expect("indexable image");
+    }
+
+    let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+    app.roots = vec![manga, comics];
+    app.refresh_all(&ctx);
+    finish_library_scan(&ctx, &mut app);
+    let labels = |app: &ReaderApp| {
+        app.folders
+            .iter()
+            .map(|folder| folder.label.clone())
+            .collect::<Vec<_>>()
+    };
+    let expected = ["Comics", "Manga", "Comics/Series 2", "Comics/Series 10"];
+    assert_eq!(labels(&app), expected);
+
+    // A subfolder can also be added as a library in its own right.
+    app.select_path(&ctx, Pick::Library, nested.clone());
+    finish_library_scan(&ctx, &mut app);
+    assert_eq!(
+        labels(&app),
+        ["Comics", "Manga", "Series 10", "Comics/Series 2"]
+    );
+    assert_eq!(app.entries.len(), 3);
+    assert_eq!(app.folders[0].comic_count, 2);
+
+    app.forget_folder(&ctx, &nested);
+    assert_eq!(labels(&app), expected);
+}
+
+#[test]
 fn selected_refresh_replaces_its_subtree_and_preserves_other_covers() {
     let ctx = egui::Context::default();
     let temporary = tempfile::tempdir().expect("library fixtures");
@@ -876,7 +905,7 @@ fn selected_refresh_replaces_its_subtree_and_preserves_other_covers() {
     app.refresh_all(&ctx);
     finish_library_scan(&ctx, &mut app);
     let cover = || CachedCover {
-        texture: Some(ctx.load_texture(
+        image: CoverImage::Ready(ctx.load_texture(
             "test cover",
             ColorImage::filled([1, 1], egui::Color32::BLACK),
             TextureOptions::LINEAR,
@@ -955,7 +984,7 @@ fn unplugged_library_releases_entries_and_ignores_late_covers_until_refresh() {
     app.covers.insert(
         comic.clone(),
         CachedCover {
-            texture: None,
+            image: CoverImage::Failed,
             last_used: 1,
         },
     );
@@ -1414,6 +1443,87 @@ fn unsupported_page_placeholder_uses_orange_in_both_themes() {
 }
 
 #[test]
+fn large_covers_follow_visibility_and_ignore_late_results() {
+    let ctx = egui::Context::default();
+    let root = tempfile::tempdir().expect("temporary library");
+    for name in ["damaged.cbz", "large.cbz", "other.cbz"] {
+        std::fs::write(root.path().join(name), []).expect("indexable fixture");
+    }
+    let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+    app.entries = library::scan(&[root.path().to_owned()])
+        .expect("index library")
+        .entries;
+    library::sort(&mut app.entries, Sort::Name);
+    app.cover_targets = app.entries.clone();
+    app.thumbnail_view_enabled = true;
+    app.library_layout = LibraryView::Thumbnails;
+    let (tx, rx) = mpsc::channel();
+    for (entry, error) in
+        app.entries
+            .iter()
+            .zip([Error::Image, Error::LargeImage, Error::LargeImage])
+    {
+        tx.send((app.cover_generation, entry.path.clone(), Err(error)))
+            .expect("cover result");
+    }
+    drop(tx);
+    app.cover_job = Some(CoverJob::new(rx));
+    app.poll_covers(&ctx);
+    app.update_large_cover(&ctx, 1);
+    assert!(
+        app.large_cover.is_none(),
+        "skip damaged and offscreen covers"
+    );
+
+    let path = app.entries[1].path.clone();
+    // Hold the worker reply until after the UI transition.
+    let start = |app: &mut ReaderApp| {
+        app.update_large_cover(&ctx, 3);
+        let active = app.large_cover.as_mut().expect("visible large cover");
+        assert_eq!(active.path, path);
+        let (tx, rx) = mpsc::channel();
+        active.job = Job(rx);
+        (active.cancel.clone(), tx)
+    };
+    let image = || Ok(make_texture(image::RgbaImage::new(128, 192), COVER_SIDE));
+    let (cancel, late) = start(&mut app);
+    app.update_large_cover(&ctx, 2);
+    assert!(!cancel.is_cancelled(), "still on screen");
+    app.update_large_cover(&ctx, 1);
+    assert!(cancel.is_cancelled());
+    app.update_large_cover(&ctx, 3);
+    late.send(image()).expect("wait for the cancelled job");
+    app.poll_covers(&ctx);
+    assert!(matches!(
+        app.covers[&path].image,
+        CoverImage::NeedsLargeDecoder
+    ));
+
+    let (cancel, late) = start(&mut app);
+    app.set_library_view(&ctx, false);
+    assert!(cancel.is_cancelled(), "Reader takes priority");
+    late.send(Err(Error::DecoderReply))
+        .expect("cancelled cover");
+    app.advance_covers(&ctx);
+    assert!(app.large_cover.is_none());
+    app.browse_benchmark(&ctx);
+    let (_, ready) = start(&mut app);
+    ready.send(image()).expect("visible cover");
+    app.poll_covers(&ctx);
+    app.set_library_view(&ctx, true);
+    app.update_large_cover(&ctx, 2);
+    assert!(
+        app.large_cover.is_none(),
+        "reuse Benchmark Library's texture"
+    );
+    assert_eq!(
+        app.covers[&path].texture().expect("cover").size(),
+        [128, 192]
+    );
+    assert_eq!(app.covers.len(), 3);
+}
+
+#[test]
 fn thumbnail_preloading_continues_in_reader() {
     let ctx = egui::Context::default();
     let dir = tempfile::tempdir().expect("temporary library");
@@ -1463,7 +1573,7 @@ fn cover_cache_evicts_old_entries_and_discards_invalidated_results() {
         app.covers.insert(
             PathBuf::from(format!("comic-{number}.cbz")),
             CachedCover {
-                texture: None,
+                image: CoverImage::Failed,
                 last_used: number as u64,
             },
         );
