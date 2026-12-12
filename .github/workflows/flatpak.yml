@@ -2,9 +2,14 @@ name: Verify Flatpak
 
 on:
   pull_request:
+    paths-ignore: &documentation
+      - '*.md'
+      - 'docs/**'
+      - 'assets/screenshots/**'
   push:
     branches: [main]
     tags: ['v*']
+    paths-ignore: *documentation
   workflow_dispatch:
 
 permissions:
