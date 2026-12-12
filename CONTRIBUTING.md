@@ -28,4 +28,4 @@ The benchmark creates libraries of 100 to 3,000 entries using hard links. It
 checks saved positions, image decoding, and thumbnail generation. The CSV
 reports median and 95th-percentile times with warm filesystem caches.
 
-For page caching, see [Session controls and launch options](README.md#session-controls-and-launch-options).
+For preload options and the page cache limit, see [Saved toolbar preferences](README.md#saved-toolbar-preferences).

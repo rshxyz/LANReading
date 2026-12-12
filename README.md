@@ -3,11 +3,11 @@
 An offline comic, manga, manhwa, and webtoon reader for Wayland on Linux.
 Open a CBZ or ZIP archive, or a folder of JPEG, PNG, WebP, or BMP pages.
 
-Simple, minimal, auditable, private, and security-minded. Reading stays local, and saving activity to disk is optional.
+Simple, minimal, auditable, private, and security-minded. LANReading saves your preferences automatically. Saving your folder list and reading positions is optional.
 
 - **Library** finds archives and image folders in your library and its subfolders. Bundled fonts display Japanese and Korean filenames.
 - **Reader** fits large pages to the window and lets you zoom up to the source resolution, within graphics limits.
-- **Benchmark Reader** compares the source page with two downsamplers and shows their sizes and timings.
+- **Benchmark Reader** shows the source page alongside the results of two downsamplers. Each panel shows its resolution and load time in milliseconds, including decoding and any resizing.
 
 ## Screenshots
 
@@ -55,9 +55,9 @@ To grant access in **Flatseal**, skip the second command. Under **LANReading →
 
 Open LANReading and choose **Add library folder → Locations**. Select the folder and click **Add this folder**.
 
-## Session controls and launch options
+## Session behavior
 
-- **Reader** starts at 100% zoom with your saved fit mode and downsampler. Changes to those three controls last for the session. Comics resume where you left off while the app is open.
+- **Reader** starts at 100% zoom with the defaults you chose in Settings. Toolbar changes to zoom, fit and downsampler last for this session. Reopening a comic in the same window resumes reading.
 - If the decoder stops, **Retry page** starts a fresh decoder. If a page read detects a change to the source, **Reopen comic** keeps your place and zoom.
 - **Library** and **Benchmark Library** share the current search and folder filter. Search starts blank after a restart.
 - **Benchmark Reader** keeps its place and zoom when you switch views.
@@ -85,16 +85,16 @@ Saved library folders are scanned at startup. **Refresh** scans the folder selec
 
 ## Settings
 
-Settings are saved as you change them.
+LANReading saves changes made in Settings automatically.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Enable thumbnail view | Off | Adds a cover grid. Visible pages take priority over loading covers. Covers above 33,554,432 pixels show a placeholder. You can still open the comic. |
-| Save library folders to disk | Off | Keeps your library folders and lets you choose a startup folder. |
-| Save reading positions to disk | Off | Resumes reading across launches. |
-| Show full file path in Reader | Off | Shows the full path in the filename bar. Comic errors always show the affected path in the reader. |
-| Load pages at source file resolution | Off | Keeps source dimensions up to the graphics limit. |
-| Skip unsupported media | Off | Skips unsupported images and videos while keeping the original page numbers. With skipping off, unsupported pages show an orange warning. Changing this in Reader restarts the current mixed-media comic on its next open. Changing it in Library or Benchmark keeps your reading position. |
+| Save library folders to disk | Off | Saves the paths of your library folders and lets you choose a startup folder. |
+| Save reading positions to disk | Off | Saves full comic paths and reading positions across launches, even if saving library folders is off. |
+| Show full file path in Reader | Off | Shows the path in the filename bar. Reader errors show the affected path even when this is off. |
+| Load pages at source file resolution | Off | Loads pages at their original dimensions, up to 8,192 pixels per side or the graphics limit, whichever is lower. |
+| Skip unsupported media | Off | Skips images and videos the reader recognizes but cannot display, such as GIF and MP4. Page numbers stay the same. When off, these pages show an orange warning. |
 | Hide navigation bar in Reader | Off | Hides the navigation bar in Reader. |
 | Hide Reader controls | Off | Hides the controls above the page. |
 | Hide filename bar | Off | Hides the filename and page details. |
@@ -102,7 +102,9 @@ Settings are saved as you change them.
 | Startup fit | Fit page | Choose Fit page, Fit width, or Actual size. |
 | Default downsampler | Lanczos3 | Choose Lanczos3, Triangle, Hermite, Mitchell, or Catmull–Rom. |
 
-### Preferences saved from the toolbars
+Changing **Skip unsupported media** in Reader restarts the current mixed-media comic at its first supported page the next time you open it. Changing it in Library or Benchmark keeps your place.
+
+### Saved toolbar preferences
 
 | Toolbar | Saved preference | Default |
 | --- | --- | --- |
@@ -115,24 +117,41 @@ Settings are saved as you change them.
 | Benchmark Reader | Middle and right downsamplers | Triangle, Lanczos3 |
 
 - Preload 5, 10 or 20 pages in each direction, choose **Full comic**, or turn preloading off.
-- **Full comic** loads nearby pages first, up to the 512 MiB cache shared by Reader and Benchmark Reader in each window.
+- **Full comic** preloads as many pages as the cache can hold, starting with nearby pages.
+- Reader and Benchmark Reader share a 512 MiB page texture cache per window. The decoder and other parts of the app use additional memory.
 - Click a column to sort. **Name** includes the extension. **Comic title A–Z** sorts `Series.cbz`, `Series 2.cbz`, then `Series 10.cbz`.
 
-## Library data on disk
+## Data stored on disk
 
 The Flatpak stores local app data under `~/.var/app/org.local.LANReading/`.
 
-| Data | Path under that directory |
+LANReading uses Linux file permissions to restrict access to your account. It stores JSON as plain text without encryption. It writes no files alongside your comics.
+
+| File | Contents |
 | --- | --- |
-| Settings | `config/lanreading/settings.json` |
-| Saved library folders | `data/lanreading/library.json` |
-| Saved comic paths and page numbers | `data/lanreading/progress.json` |
+| `config/lanreading/settings.json` | Preferences, including the full startup folder path if you choose one |
+| `config/lanreading/.settings.lock` | Empty file used to coordinate saves across windows |
+| `data/lanreading/library.json` | Library folder paths, only if you enable folder saving |
+| `data/lanreading/progress.json` | Full comic paths and the last reading position for each comic, only if you enable position saving |
 
-Saving folders and positions is opt-in. Turning off a save option removes its file. **Clear saved data** removes both files, resets privacy and the startup folder, and switches the library to List. Paths that cannot be saved as UTF-8 stay in memory.
+Pages, thumbnails and benchmark comparisons stay in memory. Paths that cannot be saved as UTF-8 also stay in memory. LANReading creates no log files.
 
-In **Folders → Forget…**, choose **Forget folder** to keep reading positions or **Forget and erase positions** to remove them from this session and saved history. Comics covered by another library folder keep their positions. Either choice leaves files and Flatpak permissions alone. Reopen any other LANReading windows after erasing history to use the updated saved data.
+### Removing saved data
 
-Pages, thumbnails, and comparisons stay in memory. LANReading creates no log files.
+| Action | What happens |
+| --- | --- |
+| Turn off a save option in Settings | Deletes the corresponding library or progress file. |
+| Clear saved data | Deletes `library.json` and `progress.json`. Turns off both save options, thumbnail view and full paths in the filename bar. Restores All folders and List view. Keeps other preferences. |
+| Folders → Forget… → Forget folder | Removes the folder from the library and keeps reading positions. |
+| Folders → Forget… → Forget and erase positions | Removes the folder and erases its reading positions from memory and disk. Comics covered by another library folder keep their positions. |
+
+These actions leave your comics and Flatpak permissions unchanged. **Clear saved data** clears reading positions in this window but keeps the current folders available until you close it. Reopen other windows to discard positions they still hold in memory.
+
+### How saves work across windows
+
+LANReading finishes writing a temporary file before replacing the old one. The empty `.settings.lock` file ensures that only one window saves settings at a time.
+
+`library.json` and `progress.json` each contain one random number called `revision`. It helps prevent an older window from restoring folders or reading positions you removed. The number contains no timestamps or comic details. LANReading keeps no revision history.
 
 ### Settings file reference
 
@@ -141,11 +160,11 @@ Dotted names describe nested keys in `settings.json`. Omitted keys use the defau
 | Key | Default | Accepted values |
 | --- | --- | --- |
 | `privacy.remember_library` | `false` | `true` saves library folders across launches, `false` keeps them for the session |
-| `privacy.remember_reading_position` | `false` | `true` saves reading positions across launches, `false` keeps them for the session |
+| `privacy.remember_reading_position` | `false` | `true` saves comic paths and reading positions across launches, `false` keeps them for the session |
 | `privacy.thumbnail_view_enabled` | `false` | `true` enables the thumbnail view, `false` disables it |
 | `privacy.show_full_path` | `false` | `true` shows the full path in the filename bar, `false` shows the filename |
-| `reader.source_sizing` | `false` | `true` keeps source resolution within graphics limits, `false` sizes pages for the viewport |
-| `reader.skip_unsupported_media` | `false` | `true` skips unsupported image and video entries, `false` shows their placeholders |
+| `reader.source_sizing` | `false` | `true` uses source dimensions within the texture limit. `false` sizes pages for the window except in Actual size mode or for pages at least three times as tall as they are wide. |
+| `reader.skip_unsupported_media` | `false` | `true` skips media the reader recognizes but cannot display, `false` shows placeholders |
 | `reader.hidden_bars.navigation` | `false` | `true` hides the navigation bar, `false` shows it |
 | `reader.hidden_bars.reader` | `false` | `true` hides the Reader controls, `false` shows them |
 | `reader.hidden_bars.filename` | `false` | `true` hides the filename bar, `false` shows it |
@@ -163,16 +182,14 @@ Dotted names describe nested keys in `settings.json`. Omitted keys use the defau
 | `benchmark.middle` | `"triangle"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
 | `benchmark.right` | `"lanczos3"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
 
-LANReading manages `privacy.pending_cleanup` for library and progress files
-awaiting deletion. Its values are `"library"` and `"progress"`. The key is
-omitted when empty.
+If deletion fails, LANReading keeps saving disabled for that file and retries on the next launch. It lists the affected files in `privacy.pending_cleanup` as `"library"`, `"progress"` or both. It omits the key when no cleanup is pending.
 
-## Security review
+## Security measures
 
 - **Flatpak** grants Wayland and graphics access. The default permissions exclude network access and user folders. Comics must be on read-only mounts. A per-file portal grant is insufficient. Saved folders reopen without following symlinks.
 - **Decoder workers** require Landlock ABI 6 and seccomp before accepting a file. Seccomp blocks opening files and creating sockets. It rejects `PROT_EXEC` in `mmap` and `mprotect`. The app and workers disable core dumps.
 - **ZIP and CBZ** pages load in memory. Workers reject unsafe paths, symlinks and duplicate names. They check headers, sizes and CRCs as each page loads.
-- **Storage** uses private files and atomic writes. A settings lock and file revisions guard against stale writes from other windows.
+- **Storage** uses unencrypted JSON files with access restricted to your Linux account. [Checks across windows](#how-saves-work-across-windows) help prevent an old save from bringing back erased reading positions.
 
 | Limit | Regular worker | Temporary large worker |
 | --- | ---: | ---: |
@@ -200,7 +217,7 @@ flowchart TD
     files["Read-only comic folders"]
     subgraph app["LANReading Flatpak"]
         ui["Main process · egui, Library, Reader and Benchmark"]
-        storage["Private JSON files"]
+        storage["Local JSON files"]
         subgraph workers["Sandboxed CPU decoding and downsampling"]
             regular["Regular worker · pages and covers"]
             large["Temporary worker · one large page"]
