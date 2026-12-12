@@ -259,9 +259,11 @@ Run `scripts/check-flatpak BUNDLE` to verify permissions, the decoder, and a fre
 
 ### Prepare a GitHub release
 
-The **Verify Flatpak** workflow builds and tests the Stable bundle from a clean checkout. Pushes to `main`, tags and manual runs save a downloadable artifact.
+**Verify Flatpak** skips pull requests and pushes to `main` that change only top-level Markdown files, `docs/` or `assets/screenshots/`. Mixed changes, version tags and manual runs still get a full build.
 
-Push the release commit to `main` and wait for **Verify Flatpak** to pass. From a clean checkout of that commit, run `scripts/push-release-tag vX.Y.Z` with the version in `Cargo.toml`. The script checks the commit and workflow result, then reruns the dependency checks before pushing the tag. Use the artifact from the successful tag run for the release.
+1. Push the versioned release commit to `main`. Wait for its **Verify Flatpak** run to pass.
+2. From that clean checkout, run `scripts/push-release-tag vX.Y.Z` using the version in `Cargo.toml`. The script requires a successful push run on that exact commit and reruns the dependency checks.
+3. Publish the GitHub release with the verified files from the tag run. Manual runs are for testing.
 
 To build locally, run `scripts/build-flatpak --release` from the release commit on a host that supports Flatpak’s sandboxed icon validator.
 
