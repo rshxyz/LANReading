@@ -3,7 +3,9 @@
 An offline comic, manga, manhwa, and webtoon reader for Wayland on Linux.
 Open a CBZ or ZIP archive, or a folder of JPEG, PNG, WebP, or BMP pages.
 
-Simple, minimal, auditable, private, and security-minded. LANReading saves your preferences automatically. Saving your folder list and reading positions is optional.
+Simple, minimal, auditable, private, and security-minded. Made by Codex.
+
+LANReading saves your preferences automatically. Saving your folder list and reading positions is optional.
 
 - **Library** finds archives and image folders in your library and its subfolders. Bundled fonts display Japanese and Korean filenames.
 - **Reader** fits large pages to the window and lets you zoom up to the source resolution, within graphics limits.
