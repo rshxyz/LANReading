@@ -17,6 +17,9 @@
   <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="1.0.15" date="2026-12-23">
+      <description><p>Updated Rust dependencies, including the JPEG decoder.</p></description>
+    </release>
     <release version="1.0.14" date="2026-12-23">
       <description>
         <p>Reader centers small pages and two-page spreads without enlarging them.</p>

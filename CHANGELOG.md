@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.15
+
+- Update compatible Rust dependencies, including the JPEG decoder. Release preparation now updates and audits the lockfile before testing.
+
 ## 1.0.14
 
 - Center small pages and two-page spreads in Reader. Pages taller than the reading area still start at the top.

@@ -2,14 +2,26 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+if (( $# > 1 )) || [[ $# == 1 && $1 != --update ]]; then
+    printf 'Usage: scripts/check-dependencies [--update]\n' >&2
+    exit 2
+fi
+
 rust_prefix=${LANREADING_RUST_PREFIX:-$(dirname "$PWD")/.toolchains}
 if [[ -x "$rust_prefix/cargo/bin/cargo" ]]; then
     export CARGO_HOME="$rust_prefix/cargo" RUSTUP_HOME="$rust_prefix/rustup"
     export PATH="$CARGO_HOME/bin:$PATH"
 fi
 
+if [[ ${1:-} == --update ]]; then
+    cargo update --verbose
+    cargo fetch --locked
+fi
+
 arch=$(uname -m)
 status=0
 cargo audit --target-os linux --target-arch "$arch" --deny unsound --deny yanked || status=$?
-cargo update --dry-run --verbose || status=$?
+if [[ $# == 0 ]]; then
+    cargo update --dry-run --verbose || status=$?
+fi
 exit "$status"
