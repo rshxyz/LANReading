@@ -32,7 +32,7 @@ if [[ -z $run ]]; then
     exit 1
 fi
 
-scripts/check-dependencies
+scripts/check-dependencies --release
 if [[ $(git rev-parse HEAD) != "$revision" || -n $(git status --porcelain) ]]; then
     printf 'The checkout changed during release verification.\n' >&2
     exit 1

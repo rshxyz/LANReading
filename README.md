@@ -54,7 +54,7 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 No folders are shared by default. Replace `$HOME/Comics` with your comics folder.
 
 ```sh
-flatpak install --user --bundle ./LANReading-1.0.15-x86_64.flatpak
+flatpak install --user --bundle ./LANReading-1.0.16-x86_64.flatpak
 flatpak override --user --filesystem="$HOME/Comics:ro" org.local.LANReading
 ```
 
@@ -321,8 +321,8 @@ Run `scripts/check-flatpak BUNDLE` to verify permissions, the decoder, and a fre
 **Verify Flatpak** skips pull requests and pushes to `main` that change only top-level Markdown files, `docs/` or `assets/screenshots/`. Mixed changes, version tags and manual runs still get a full build.
 
 1. Run `scripts/check-dependencies --update` to update compatible crates, fetch them and audit the new lockfile. Review the changes, run the SDK tests and check the installed Flatpak.
-2. Include the tested `Cargo.lock` in the versioned release commit. Push to `main` and wait for **Verify Flatpak** to pass.
-3. From that clean checkout, run `scripts/push-release-tag vX.Y.Z` using the version in `Cargo.toml`. The script checks the exact commit and reruns the audit.
+2. Include the tested `Cargo.lock` in the release commit. Run `scripts/check-dependencies --release` before pushing to `main`. Wait for **Verify Flatpak** to pass.
+3. From that clean checkout, run `scripts/push-release-tag vX.Y.Z` using the version in `Cargo.toml`. The script verifies the commit and repeats the release dependency check.
 4. Publish the GitHub release with the verified files from the tag run. Manual runs are for testing.
 
 To build locally, run `scripts/build-flatpak --release` from the release commit on a host that supports Flatpak’s sandboxed icon validator.
@@ -333,7 +333,9 @@ To sign a Flatpak remote, pass a GPG fingerprint to `scripts/build-flatpak --rel
 
 ### Dependency maintenance
 
-Run `scripts/check-dependencies` weekly to audit and list updates without changing the lockfile. Apply compatible updates before each release. Review security findings promptly and changes outside the version ranges in `Cargo.toml` separately.
+Run `scripts/check-dependencies` weekly to audit and list updates without changing the lockfile. Before release testing, also review major crate upgrades, Rust, Flatpak, CI actions, cargo-audit and bundled fonts.
+
+The `--release` check stops if the audit fails or Cargo would change the tested lockfile. Apply updates in the test build and repeat the checks before publishing.
 
 For library benchmarks and contribution notes, see [CONTRIBUTING.md](CONTRIBUTING.md).
 

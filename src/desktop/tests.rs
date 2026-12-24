@@ -688,7 +688,7 @@ fn library_list_columns_and_thumbnail_rows_are_configurable() {
     let cover = app.covers[&cover_path]
         .texture()
         .expect("cover is ready in List");
-    assert_eq!(cover.size(), [12, 18]);
+    assert_eq!(cover.resolution(), [12, 18]);
     let cover_id = cover.id();
 
     let _ = render(&mut app, Some(labels["Thumbnails"].center()));
@@ -745,7 +745,7 @@ fn library_list_columns_and_thumbnail_rows_are_configurable() {
         .expect("finish a cover while Reader is open");
     app.advance_covers(&ctx);
     let texture = app.covers[&cover_path].texture().expect("ready cover");
-    assert_eq!(texture.size(), [18, 24]);
+    assert_eq!(texture.resolution(), [18, 24]);
     app.toggle_thumbnail_view(false)
         .expect("disable thumbnail view");
     assert!(cover_stopped.load(Ordering::Relaxed));
@@ -1504,7 +1504,7 @@ fn large_covers_follow_visibility_and_ignore_late_results() {
         "reuse Benchmark Library's texture"
     );
     assert_eq!(
-        app.covers[&path].texture().expect("cover").size(),
+        app.covers[&path].texture().expect("cover").resolution(),
         [128, 192]
     );
     assert_eq!(app.covers.len(), 3);

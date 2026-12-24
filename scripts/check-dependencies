@@ -2,8 +2,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-if (( $# > 1 )) || [[ $# == 1 && $1 != --update ]]; then
-    printf 'Usage: scripts/check-dependencies [--update]\n' >&2
+if (( $# > 1 )) || [[ $# == 1 && $1 != --update && $1 != --release ]]; then
+    printf 'Usage: scripts/check-dependencies [--update | --release]\n' >&2
     exit 2
 fi
 
@@ -21,7 +21,14 @@ fi
 arch=$(uname -m)
 status=0
 cargo audit --target-os linux --target-arch "$arch" --deny unsound --deny yanked || status=$?
-if [[ $# == 0 ]]; then
-    cargo update --dry-run --verbose || status=$?
-fi
+case ${1:-} in
+    '') cargo update --dry-run --verbose || status=$? ;;
+    --release)
+        # Fail if Cargo would change the tested lockfile.
+        cargo update --locked --verbose || {
+            status=$?
+            printf 'Release check failed. Resolve dependency changes and retest before publishing.\n' >&2
+        }
+        ;;
+esac
 exit "$status"

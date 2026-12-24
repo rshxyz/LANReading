@@ -1,6 +1,6 @@
 [package]
 name = "lanreading"
-version = "1.0.15"
+version = "1.0.16"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
@@ -12,7 +12,7 @@ default-run = "lanreading"
 flatpak = []
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wayland", "wgpu_no_default_features"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wayland", "wgpu_no_default_features"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 landlock = "0.4.8"

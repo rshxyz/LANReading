@@ -4,7 +4,8 @@ See `NOTICE` for the project's source history and credits.
 
 - Build and test with Cargo, preferably inside the Freedesktop 26.08 SDK.
 - Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
-- For releases, run `scripts/check-dependencies --update` before testing. Review the lockfile and runtime crate changes, then publish the tested lockfile.
+- Before release testing, update compatible crates with `scripts/check-dependencies --update`. Review new major versions, Rust and Cargo, the Flatpak runtime and SDK, CI actions, cargo-audit and bundled fonts in the same pass.
+- Review the lockfile and Linux runtime crate changes. Run `scripts/check-dependencies --release` before pushing a release commit. Publish the tested lockfile unchanged. Retest after any dependency change.
 - Keep core/archive/library code independent of egui.
 - Preserve `COPYING.txt` and upstream attribution.
 - English only. The desktop app runs in Flatpak on Wayland.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.16
+
+- Check for pending compatible crate updates before tagging a release.
+- Update egui and eframe to 0.38.1. This includes a fix for continuous redrawing on Wayland while a text field has focus.
+
 ## 1.0.15
 
 - Update compatible Rust dependencies, including the JPEG decoder. Release preparation now updates and audits the lockfile before testing.

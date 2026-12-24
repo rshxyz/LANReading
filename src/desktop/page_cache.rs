@@ -142,7 +142,7 @@ impl ReaderApp {
         }
         let page = match result {
             Ok(load) => {
-                let bytes = load.image.pixels.pixels.len() * std::mem::size_of::<egui::Color32>();
+                let bytes = std::mem::size_of_val(load.image.pixels.pixels());
                 let mut available = self.cache_available(budget, index);
                 if bytes > available {
                     let mut evict: Vec<_> = self.farther_pages(visible.clone(), index).collect();

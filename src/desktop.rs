@@ -658,7 +658,7 @@ impl Rendered {
                 let wanted = fitted_dimensions(original, bounds).map(|side| side as usize);
                 let minimum = page
                     .texture
-                    .size()
+                    .resolution()
                     .into_iter()
                     .zip(wanted)
                     .all(|(side, want)| side >= want && (!exact || side - want <= 2));
@@ -672,7 +672,7 @@ impl Rendered {
 
     fn details(&self) -> Option<String> {
         let Self::Image(page) = self else { return None };
-        let [width, height] = page.texture.size();
+        let [width, height] = page.texture.resolution();
         let ms = page.elapsed.as_secs_f64() * 1000.0;
         let downsampler = page.downsampler.map_or("Source", Scaler::label);
         Some(format!("{width} × {height} · {ms:.1} ms · {downsampler}"))
@@ -2541,7 +2541,7 @@ impl ReaderApp {
                 Some(Rendered::Image(page)) => {
                     source_scale = source_scale.min(viewport.source_scale(page.original));
                     ready_scale = ready_scale.min(texture_display_scale(
-                        page.texture.size_vec2(),
+                        page.texture.resolution_vec2(),
                         page.original,
                         viewport.pixel_ratio,
                     ));
@@ -2575,7 +2575,7 @@ impl ReaderApp {
                             let image_rect = page_image_rect(
                                 origin,
                                 size,
-                                page.texture.size_vec2(),
+                                page.texture.resolution_vec2(),
                                 viewport.pixel_ratio,
                             );
                             ui.painter().image(

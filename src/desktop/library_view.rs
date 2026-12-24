@@ -391,7 +391,7 @@ impl ReaderApp {
             );
             return;
         };
-        let size = texture.size_vec2();
+        let size = texture.resolution_vec2();
         let scale = (area.width() / size.x).min(area.height() / size.y);
         ui.painter().image(
             texture.id(),

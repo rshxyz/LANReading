@@ -17,6 +17,9 @@
   <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="1.0.16" date="2026-12-23">
+      <description><p>Updated the desktop interface and text rendering libraries.</p></description>
+    </release>
     <release version="1.0.15" date="2026-12-23">
       <description><p>Updated Rust dependencies, including the JPEG decoder.</p></description>
     </release>

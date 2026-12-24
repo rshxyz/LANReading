@@ -136,7 +136,7 @@ impl Comparison {
         let dimensions = self.dimensions(target);
         dimensions == original.map(|side| side as usize)
             || (target.scaler_for(original) == Scaler::Triangle
-                && dimensions == self.source.texture.size())
+                && dimensions == self.source.texture.resolution())
     }
 
     fn needs_scaler(&self, request: Request, bounds: [u32; 2], scaler: Scaler) -> bool {
@@ -434,8 +434,7 @@ impl ScalerBenchmark {
                         {
                             comparison.scaled[scaler as usize] = None;
                             let panel = sample.and_then(|sample| {
-                                let bytes = sample.image.pixels.pixels.len()
-                                    * std::mem::size_of::<egui::Color32>();
+                                let bytes = std::mem::size_of_val(sample.image.pixels.pixels());
                                 if bytes > PAGE_CACHE_BYTES.saturating_sub(comparison.bytes()) {
                                     return Err(Error::Limit("benchmark texture memory"));
                                 }
@@ -702,7 +701,7 @@ impl ScalerBenchmark {
                         .filter_map(|view| view.panel.and_then(|panel| panel.ok()))
                     {
                         scale = scale.min(texture_display_scale(
-                            panel.texture.size_vec2(),
+                            panel.texture.resolution_vec2(),
                             comparison.original,
                             viewport.pixel_ratio,
                         ));
@@ -728,7 +727,7 @@ impl ScalerBenchmark {
                         let area = page_image_rect(
                             origin,
                             drawn,
-                            panel.texture.size_vec2(),
+                            panel.texture.resolution_vec2(),
                             viewport.pixel_ratio,
                         );
                         painter.image(
@@ -776,7 +775,7 @@ fn comparison_heading(
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(Ok(panel)) = view.panel {
-                let [width, height] = panel.texture.size();
+                let [width, height] = panel.texture.resolution();
                 let ms = panel.elapsed.as_secs_f64() * 1000.0;
                 ui.label(format!("{width} × {height} · {ms:.1} ms"))
                     .on_hover_text("Decode and resize time. Drag any page to pan all three.");
@@ -891,7 +890,7 @@ mod tests {
                         if benchmark.shown.is_none() {
                             let request = benchmark.sample_request(viewport, false);
                             let source = test_panel(ui.ctx(), [643, 771], 1);
-                            let original = source.texture.size_vec2();
+                            let original = source.texture.resolution_vec2();
                             let mut scaled = std::array::from_fn(|_| None);
                             let ids = request.scalers.map(|scaler| {
                                 // The decoder rounds the fitted dimensions to whole pixels.
