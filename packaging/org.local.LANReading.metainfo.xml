@@ -17,6 +17,12 @@
   <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="1.0.14" date="2026-12-23">
+      <description>
+        <p>Reader centers small pages and two-page spreads without enlarging them.</p>
+        <p>Press E to return to the previous comic and page after a random jump with R. Each window keeps up to five jumps in memory.</p>
+      </description>
+    </release>
     <release version="1.0.13" date="2026-12-12">
       <description>
         <p>Browse and Startup folder now list the libraries you added before their subfolders.</p>

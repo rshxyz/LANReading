@@ -54,7 +54,7 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 No folders are shared by default. Replace `$HOME/Comics` with your comics folder.
 
 ```sh
-flatpak install --user --bundle ./LANReading-1.0.13-x86_64.flatpak
+flatpak install --user --bundle ./LANReading-1.0.14-x86_64.flatpak
 flatpak override --user --filesystem="$HOME/Comics:ro" org.local.LANReading
 ```
 
@@ -65,6 +65,7 @@ Open LANReading and choose **Add library folder → Locations**. Select the fold
 ## Session behavior
 
 - **Reader** starts at 100% zoom with the defaults you chose in Settings. Toolbar changes to zoom, fit and downsampler last for this session. Reopening a comic in the same window resumes reading.
+- Small pages stay centered at their original size. Two-page spreads are centered together. Tall pages start at the top.
 - If the decoder stops, **Retry page** starts a fresh decoder. If a page read detects a change to the source, **Reopen comic** keeps your place and zoom.
 - **Library** and **Benchmark Library** share the current search and folder filter. Search starts blank after a restart.
 - **Browse** and **Startup folder** list **All folders** first, then the libraries you added, then their subfolders. Each group sorts by name.
@@ -82,6 +83,7 @@ Saved library folders are scanned at startup. **Refresh** scans the folder selec
 | Ctrl+O | Open a comic |
 | Ctrl+Left / Ctrl+Right | Previous or next comic in the current library results, in the selected sort order |
 | R | Open a different random comic from the selected folder and its subfolders, or from every library when **All folders** is selected. The search text has no effect. |
+| E | Go back one random jump in Reader, returning to the comic and page you left. Each window remembers up to five jumps in memory. |
 | Left / Right | Turn a page or spread, following manga direction |
 | Page Up / Page Down | Previous or next page or spread |
 | Scroll up / down | Scroll the page. At an edge, scroll twice in the same direction to turn a page. |
@@ -142,7 +144,7 @@ LANReading uses Linux file permissions to restrict access to your account. It st
 | `data/lanreading/library.json` | Library folder paths, only if you enable folder saving |
 | `data/lanreading/progress.json` | Full comic paths and the last reading position for each comic, only if you enable position saving |
 
-Pages, thumbnails and benchmark comparisons stay in memory. Paths that cannot be saved as UTF-8 also stay in memory. LANReading creates no log files.
+Pages, thumbnails and benchmark comparisons stay in memory. Opening a comic manually, switching comics with Ctrl+Left or Ctrl+Right, clearing saved data or closing the window clears its random jump history. Paths that cannot be saved as UTF-8 also stay in memory. LANReading creates no log files.
 
 ### Removing saved data
 

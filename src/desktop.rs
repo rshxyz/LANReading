@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroUsize,
     ops::Range,
     path::{Path, PathBuf},
@@ -598,6 +598,14 @@ enum OpenSource {
     Library(Entry),
 }
 
+const RANDOM_HISTORY_LIMIT: usize = 5;
+
+struct RandomVisit {
+    path: PathBuf,
+    page: usize,
+    from_library: bool,
+}
+
 impl OpenSource {
     fn path(&self) -> &Path {
         match self {
@@ -950,6 +958,7 @@ pub struct ReaderApp {
     file_picker: Option<FilePicker>,
     comic: Option<Arc<Comic>>,
     open_source: Option<OpenSource>,
+    random_history: VecDeque<RandomVisit>,
     reopen_page: Option<usize>,
     pending_open: Option<OpenSource>,
     opening: Option<PathBuf>,
@@ -1149,6 +1158,7 @@ impl ReaderApp {
             file_picker: None,
             comic: None,
             open_source: None,
+            random_history: VecDeque::new(),
             reopen_page: None,
             pending_open: None,
             opening: None,
@@ -1336,6 +1346,8 @@ impl ReaderApp {
                     .zip(current.get(path))
                     .is_some_and(|(old, new)| old.same_cover(new))
         });
+        self.random_history
+            .retain(|visit| !visit.from_library || current.contains_key(&visit.path));
         self.entries = view.entries;
         self.folders = view.folders;
         if self
@@ -1443,6 +1455,8 @@ impl ReaderApp {
             scan.forgotten_roots.insert(root.to_path_buf());
         }
         let covered = |path: &Path| self.roots.iter().any(|root| path.starts_with(root));
+        self.random_history
+            .retain(|visit| !visit.path.starts_with(root) || covered(&visit.path));
         if self.folder.as_ref().is_some_and(|path| !covered(path)) {
             self.folder = None;
         }
@@ -2550,17 +2564,16 @@ impl ReaderApp {
             .id_salt((self.generation, self.position.page, self.position.double))
             .auto_shrink([false; 2])
             .show_viewport(ui, |ui, visible| {
-                let content = drawn + Vec2::splat(4.0);
-                let canvas = viewport.size.max(content);
+                let canvas = viewport.size.max(drawn + Vec2::splat(4.0));
                 let (rect, response) = ui.allocate_exact_size(canvas, egui::Sense::click());
-                let mut x = rect.left() + ((canvas.x - content.x) * 0.5).max(0.0);
-                let y = rect.top() + 2.0;
+                // Center the whole spread. Oversized pages start at the canvas padding.
+                let mut origin = rect.center() - drawn * 0.5;
                 for index in pages {
                     match self.textures.get(&index) {
                         Some(Rendered::Image(page)) => {
                             let size = page.original * scale;
                             let image_rect = page_image_rect(
-                                egui::pos2(x, y),
+                                origin,
                                 size,
                                 page.texture.size_vec2(),
                                 viewport.pixel_ratio,
@@ -2571,19 +2584,19 @@ impl ReaderApp {
                                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                                 egui::Color32::WHITE,
                             );
-                            x = image_rect.right();
+                            origin.x = image_rect.right();
                         }
                         Some(Rendered::Error(_)) => {
-                            x += MISSING_PAGE_SIDE * scale;
+                            origin.x += MISSING_PAGE_SIDE * scale;
                         }
                         None => {
                             if self.page_failure.is_none() {
                                 ui.put(
-                                    egui::Rect::from_min_size(egui::pos2(x, y), Vec2::splat(28.0)),
+                                    egui::Rect::from_min_size(origin, Vec2::splat(28.0)),
                                     egui::Spinner::new(),
                                 );
                             }
-                            x += MISSING_PAGE_SIDE * scale;
+                            origin.x += MISSING_PAGE_SIDE * scale;
                         }
                     }
                 }

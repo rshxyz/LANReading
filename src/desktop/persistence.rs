@@ -276,6 +276,7 @@ impl ReaderApp {
         self.startup_folder = None;
         self.progress = None;
         self.session_positions.clear();
+        self.random_history.clear();
         self.pending_progress.clear();
         self.progress_due = None;
         self.progress_ok = true;

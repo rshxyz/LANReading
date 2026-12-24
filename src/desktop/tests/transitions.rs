@@ -19,6 +19,104 @@ fn book(path: &Path) -> Comic {
 }
 
 #[test]
+fn random_back_restores_each_visit_even_if_the_same_comic_was_read_again() {
+    let dir = tempfile::tempdir().expect("temporary reader profile");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    let shelf = dir.path().join("shelf");
+    let first = shelf.join("first");
+    let second = shelf.join("second");
+    book(&first);
+    book(&second);
+    app.select_path(&ctx, Pick::Library, shelf);
+    finish_library_scan(&ctx, &mut app);
+    app.open(&ctx, OpenSource::Selected(first.clone()));
+    finish_comic_open(&ctx, &mut app);
+    let press = |app: &mut ReaderApp, key| press_reader_key(&ctx, app, key, egui::Modifiers::NONE);
+    app.set_page(1);
+    press(&mut app, Key::R);
+    press(&mut app, Key::E);
+    assert_eq!(app.random_history.len(), 1, "busy Reader ignores Back");
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.comic.as_ref().expect("open comic").path, second);
+    app.set_page(2);
+    press(&mut app, Key::R);
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.comic.as_ref().expect("open comic").path, first);
+    app.set_page(3);
+
+    press_reader_key(&ctx, &mut app, Key::E, egui::Modifiers::CTRL);
+    app.set_library_view(&ctx, true);
+    press(&mut app, Key::E);
+    app.set_library_view(&ctx, false);
+    assert_eq!(app.random_history.len(), 2);
+    press(&mut app, Key::E);
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.comic.as_ref().expect("open comic").path, second);
+    assert!(matches!(app.open_source, Some(OpenSource::Library(_))));
+    assert_eq!(app.position.page, 2);
+    press(&mut app, Key::E);
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.comic.as_ref().expect("open comic").path, first);
+    assert!(matches!(app.open_source, Some(OpenSource::Selected(_))));
+    assert_eq!(app.position.page, 1);
+    press(&mut app, Key::E);
+    assert!(app.open.is_none() && app.random_history.is_empty());
+    assert!(!dir.path().join("data").exists());
+
+    fs::remove_dir_all(&second).expect("remove second comic");
+    press(&mut app, Key::R);
+    finish_comic_open(&ctx, &mut app);
+    assert!(app.failed_open.is_some());
+    press(&mut app, Key::E);
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.comic.as_ref().expect("open comic").path, first);
+    assert_eq!(app.position.page, 1);
+}
+
+#[test]
+fn random_history_is_bounded_and_respects_open_forget_and_clear() {
+    let dir = tempfile::tempdir().expect("temporary reader profile");
+    let ctx = egui::Context::default();
+    let mut app = window(dir.path(), &ctx);
+    let shelf = dir.path().join("shelf");
+    let first = shelf.join("first");
+    let second = shelf.join("second");
+    book(&first);
+    book(&second);
+    app.select_path(&ctx, Pick::Library, shelf.clone());
+    finish_library_scan(&ctx, &mut app);
+    app.open(&ctx, OpenSource::Selected(first.clone()));
+    finish_comic_open(&ctx, &mut app);
+    for _ in 0..6 {
+        app.open_random_comic(&ctx);
+        finish_comic_open(&ctx, &mut app);
+    }
+    assert_eq!(app.random_history.len(), 5);
+    for expected in [&second, &first, &second, &first, &second] {
+        press_reader_key(&ctx, &mut app, Key::E, egui::Modifiers::NONE);
+        finish_comic_open(&ctx, &mut app);
+        assert_eq!(&app.comic.as_ref().expect("open comic").path, expected);
+    }
+    press_reader_key(&ctx, &mut app, Key::E, egui::Modifiers::NONE);
+    assert!(app.open.is_none() && app.random_history.is_empty());
+    app.open_random_comic(&ctx);
+    finish_comic_open(&ctx, &mut app);
+    app.open(&ctx, OpenSource::Selected(first));
+    finish_comic_open(&ctx, &mut app);
+    assert!(app.random_history.is_empty());
+    app.open_random_comic(&ctx);
+    finish_comic_open(&ctx, &mut app);
+    app.clear_saved().expect("clear saved data");
+    assert!(app.random_history.is_empty());
+    app.open_random_comic(&ctx);
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.random_history.len(), 1);
+    app.forget_folder(&ctx, &shelf);
+    assert!(app.random_history.is_empty());
+}
+
+#[test]
 fn second_opt_in_preserves_first_windows_library() {
     let dir = tempfile::tempdir().expect("temporary profile");
     let root = dir.path();

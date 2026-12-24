@@ -10,12 +10,17 @@ impl ReaderApp {
     }
 
     pub(super) fn open(&mut self, ctx: &egui::Context, source: OpenSource) {
+        self.random_history.clear();
+        self.load_comic(ctx, source, None);
+    }
+
+    fn load_comic(&mut self, ctx: &egui::Context, source: OpenSource, page: Option<usize>) {
         self.stop_cover_batch();
         self.cancel_page_job();
         self.generation = self.generation.wrapping_add(1);
         self.comic = None;
         self.open_source = Some(source.clone());
-        self.reopen_page = None;
+        self.reopen_page = page;
         self.page_failure = None;
         self.retry_page = None;
         self.textures.clear();
@@ -39,8 +44,7 @@ impl ReaderApp {
                     .filter(|_| !self.restart_on_open)
                     .map(|comic| comic.source_page(self.position.page))
             });
-            self.open(ctx, source);
-            self.reopen_page = page;
+            self.load_comic(ctx, source, page);
         }
     }
 
@@ -86,7 +90,41 @@ impl ReaderApp {
             self.notice = Some("Could not choose a random comic.".into());
             return;
         };
-        self.open(ctx, OpenSource::Library(candidates[index].clone()));
+        let next = OpenSource::Library(candidates[index].clone());
+        if let Some(comic) = &self.comic {
+            if self.random_history.len() == RANDOM_HISTORY_LIMIT {
+                self.random_history.pop_front();
+            }
+            self.random_history.push_back(RandomVisit {
+                path: comic.path.clone(),
+                page: if self.restart_on_open {
+                    0
+                } else {
+                    comic.source_page(self.position.page)
+                },
+                from_library: matches!(self.open_source, Some(OpenSource::Library(_))),
+            });
+        }
+        self.load_comic(ctx, next, None);
+    }
+
+    fn back_from_random(&mut self, ctx: &egui::Context) {
+        if self.opening.is_some() {
+            return;
+        }
+        while let Some(visit) = self.random_history.pop_back() {
+            // Keep library opens relative to a current library root, even after a refresh.
+            let source = if visit.from_library {
+                let Some(entry) = self.entries.iter().find(|entry| entry.path == visit.path) else {
+                    continue;
+                };
+                OpenSource::Library(entry.clone())
+            } else {
+                OpenSource::Selected(visit.path)
+            };
+            self.load_comic(ctx, source, Some(visit.page));
+            break;
+        }
     }
 
     pub(super) fn set_page(&mut self, page: usize) {
@@ -275,21 +313,24 @@ impl ReaderApp {
             }
             return;
         }
-        if ctx.input(|input| {
-            input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key {
-                        key: Key::R,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                        ..
-                    }
-                )
+        let random_key = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key: key @ (Key::R | Key::E),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                    ..
+                } => Some(*key),
+                _ => None,
             })
-        }) {
-            self.open_random_comic(ctx);
+        });
+        if let Some(key) = random_key {
+            if key == Key::R {
+                self.open_random_comic(ctx);
+            } else {
+                self.back_from_random(ctx);
+            }
             return;
         }
         let comic_direction = ctx.input_mut(|input| {

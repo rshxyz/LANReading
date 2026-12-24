@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.14
+
+- Center small pages and two-page spreads in Reader. Pages taller than the reading area still start at the top.
+- Press E to retrace up to five random comic jumps in the current Reader window. Each jump remembers the comic and page in memory only.
+
 ## 1.0.13
 
 - List added library folders before subfolders in Browse and Startup folder. A subfolder added as a library appears once, with the other libraries.

@@ -312,6 +312,44 @@ fn reader_wheel_requires_two_fresh_scrolls_at_the_edge() {
     assert_eq!(app.position.page, 0);
 }
 
+fn press_reader_key(
+    ctx: &egui::Context,
+    app: &mut ReaderApp,
+    key: Key,
+    modifiers: egui::Modifiers,
+) {
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            events: [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec(),
+            ..Default::default()
+        },
+        |ui| app.shortcuts(ui.ctx()),
+    );
+    output.textures_delta.clear();
+}
+
+fn finish_comic_open(ctx: &egui::Context, app: &mut ReaderApp) {
+    let result = app
+        .open
+        .as_ref()
+        .expect("shortcut starts opening a comic")
+        .0
+        .recv_timeout(Duration::from_secs(2))
+        .expect("comic open finished");
+    let (tx, rx) = mpsc::channel();
+    tx.send(result).expect("requeue completed open");
+    app.open = Some(Job(rx));
+    app.poll(ctx);
+}
+
 #[test]
 fn ctrl_arrows_follow_filtered_library_order_and_restore_progress() {
     let directory = tempfile::tempdir().expect("temporary library");
@@ -344,55 +382,23 @@ fn ctrl_arrows_follow_filtered_library_order_and_restore_progress() {
     app.show_comic(Comic::open(&later).expect("open starting comic"));
     app.set_page(1);
 
-    let press = |app: &mut ReaderApp, key, modifiers| {
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: [true, false]
-                    .map(|pressed| egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers,
-                    })
-                    .to_vec(),
-                ..Default::default()
-            },
-            |ui| app.shortcuts(ui.ctx()),
-        );
-        output.textures_delta.clear();
-    };
-    let finish_open = |app: &mut ReaderApp| {
-        let result = app
-            .open
-            .as_ref()
-            .expect("shortcut starts opening a comic")
-            .0
-            .recv_timeout(Duration::from_secs(2))
-            .expect("neighbor opened");
-        let (tx, rx) = mpsc::channel();
-        tx.send(result).expect("requeue completed open");
-        app.open = Some(Job(rx));
-        app.poll(&ctx);
-    };
-
-    press(&mut app, Key::ArrowLeft, egui::Modifiers::CTRL);
+    press_reader_key(&ctx, &mut app, Key::ArrowLeft, egui::Modifiers::CTRL);
     assert!(app.open.is_none());
     assert_eq!(app.position.page, 1);
 
-    press(&mut app, Key::ArrowRight, egui::Modifiers::CTRL);
-    finish_open(&mut app);
+    press_reader_key(&ctx, &mut app, Key::ArrowRight, egui::Modifiers::CTRL);
+    finish_comic_open(&ctx, &mut app);
     assert_eq!(app.comic.as_ref().expect("next comic").path, earlier);
     assert_eq!(app.position.page, 0);
 
-    press(&mut app, Key::ArrowLeft, egui::Modifiers::NONE);
+    press_reader_key(&ctx, &mut app, Key::ArrowLeft, egui::Modifiers::NONE);
     assert_eq!(app.position.page, 1);
-    press(&mut app, Key::ArrowRight, egui::Modifiers::CTRL);
+    press_reader_key(&ctx, &mut app, Key::ArrowRight, egui::Modifiers::CTRL);
     assert!(app.open.is_none());
     assert_eq!(app.position.page, 1);
 
-    press(&mut app, Key::ArrowLeft, egui::Modifiers::CTRL);
-    finish_open(&mut app);
+    press_reader_key(&ctx, &mut app, Key::ArrowLeft, egui::Modifiers::CTRL);
+    finish_comic_open(&ctx, &mut app);
     assert_eq!(app.comic.as_ref().expect("previous comic").path, later);
     assert_eq!(app.position.page, 1);
 }
@@ -424,28 +430,9 @@ fn random_comic_shortcut_uses_the_folder_and_excludes_search_and_current_comic()
         app.show_comic(Comic::open(&current).expect("open current comic"));
         app
     };
-    let press_r = |app: &mut ReaderApp, modifiers| {
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: [true, false]
-                    .map(|pressed| egui::Event::Key {
-                        key: Key::R,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers,
-                    })
-                    .to_vec(),
-                ..Default::default()
-            },
-            |ui| app.shortcuts(ui.ctx()),
-        );
-        output.textures_delta.clear();
-    };
-
     let mut selected = new_reader();
     selected.folder = Some(current.clone());
-    press_r(&mut selected, egui::Modifiers::NONE);
+    press_reader_key(&ctx, &mut selected, Key::R, egui::Modifiers::NONE);
     assert!(selected.opening.is_none());
     assert_eq!(selected.comic.as_ref().expect("still open").path, current);
     assert_eq!(
@@ -454,18 +441,18 @@ fn random_comic_shortcut_uses_the_folder_and_excludes_search_and_current_comic()
     );
 
     selected.folder = Some(shelf);
-    press_r(&mut selected, egui::Modifiers::CTRL);
+    press_reader_key(&ctx, &mut selected, Key::R, egui::Modifiers::CTRL);
     assert!(selected.opening.is_none());
-    press_r(&mut selected, egui::Modifiers::NONE);
+    press_reader_key(&ctx, &mut selected, Key::R, egui::Modifiers::NONE);
     assert_eq!(selected.opening.as_deref(), Some(next.as_path()));
 
     let mut all_folders = new_reader();
     all_folders.entries.retain(|entry| entry.path != next);
     all_folders.set_library_view(&ctx, true);
-    press_r(&mut all_folders, egui::Modifiers::NONE);
+    press_reader_key(&ctx, &mut all_folders, Key::R, egui::Modifiers::NONE);
     assert!(all_folders.opening.is_none());
     all_folders.set_library_view(&ctx, false);
-    press_r(&mut all_folders, egui::Modifiers::NONE);
+    press_reader_key(&ctx, &mut all_folders, Key::R, egui::Modifiers::NONE);
     assert_eq!(all_folders.opening.as_deref(), Some(across.as_path()));
 }
 
@@ -1851,6 +1838,72 @@ fn fit_and_manual_zoom_never_exceed_source_pixels() {
 }
 
 #[test]
+fn small_pages_center_at_native_size_and_tall_pages_start_at_the_top() {
+    let folder = tempfile::tempdir().expect("temporary comic folder");
+    std::fs::write(folder.path().join("cover.png"), []).expect("indexable cover");
+    let ctx = egui::Context::default();
+    let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+    app.show_comic(Comic::open(folder.path()).expect("test comic"));
+    app.library_view = false;
+    let texture = ctx.load_texture(
+        "cover",
+        ColorImage::filled([256; 2], egui::Color32::WHITE),
+        TextureOptions::LINEAR,
+    );
+    let id = texture.id();
+    app.textures.insert(
+        0,
+        Rendered::Image(RenderedPage {
+            texture,
+            original: Vec2::splat(256.0),
+            requested_scaler: app.scaler,
+            downsampler: None,
+            elapsed: Duration::ZERO,
+        }),
+    );
+    for (fit, height) in [
+        (Fit::Page, 600.0),
+        (Fit::Width, 600.0),
+        (Fit::Width, 180.0),
+        (Fit::Actual, 480.0),
+    ] {
+        app.fit = fit;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, height),
+            )),
+            ..Default::default()
+        };
+        let mut view = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                view = ui.available_rect_before_wrap();
+                app.reader(ui);
+            });
+        });
+        output.textures_delta.clear();
+        let page = ctx
+            .tessellate(output.shapes, output.pixels_per_point)
+            .iter()
+            .find_map(|item| match &item.primitive {
+                egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id => {
+                    Some(mesh.calc_bounds())
+                }
+                _ => None,
+            })
+            .expect("painted cover");
+        assert_eq!(page.size(), Vec2::splat(256.0));
+        assert_eq!(page.center().x, view.center().x);
+        if view.height() < page.height() {
+            assert_eq!(page.top(), view.top() + 2.0);
+        } else {
+            assert_eq!(page.center().y, view.center().y);
+        }
+    }
+}
+
+#[test]
 fn reader_aligns_single_pages_and_spreads_on_fractional_displays() {
     let folder = tempfile::tempdir().expect("test comic folder");
     for name in ["0.png", "1.png", "2.png"] {
@@ -1944,6 +1997,9 @@ fn reader_aligns_single_pages_and_spreads_on_fractional_displays() {
                 })
             });
             let first = rects[0].expect("first page painted");
+            let spread = rects[1].map_or(first, |second| first.union(second));
+            let center = input.screen_rect.expect("test window").center();
+            assert!((spread.center() - center).length() * pixel_ratio <= 1.0);
             if double {
                 let second = rects[1].expect("second page painted");
                 let (left, right) = if manga {
