@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.17
+
+- Speed up resizing for large pages and covers while keeping the same downsampling filters.
+- Reduce peak memory when opening CBZ and ZIP files with many long filenames. The page list and duplicate check now share one copy of each page name.
+- Update Rust dependencies, including the library used to decompress ZIP entries.
+
 ## 1.0.16
 
 - Check for pending compatible crate updates before tagging a release.

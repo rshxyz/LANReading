@@ -16,6 +16,7 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io::{self, Cursor, Read, Seek},
+    rc::Rc,
 };
 
 mod png_rows;
@@ -30,7 +31,7 @@ pub(super) struct Archive {
 }
 
 struct ArchivePage {
-    name: Vec<u8>,
+    name: Rc<[u8]>,
     member: Option<Member>,
 }
 
@@ -77,23 +78,23 @@ impl Archive {
             if !safe_name(name) || entry.mode().is_symlink() {
                 return Err(Error::UnsafePath);
             }
-            if !names.insert(name.to_vec()) {
+            // Keep one copy after rawzip reuses its buffer. The index and the
+            // temporary duplicate check share the same immutable filename.
+            let name: Rc<[u8]> = Rc::from(name);
+            if !names.insert(Rc::clone(&name)) {
                 return Err(Error::Archive);
             }
             if entry.is_dir() {
                 continue;
             }
-            let Some(supported) = visible_media(&String::from_utf8_lossy(name)) else {
+            let Some(supported) = visible_media(&String::from_utf8_lossy(&name)) else {
                 continue;
             };
             if pages.len() == MAX_PAGES {
                 return Err(DecoderLimit::PageCount.into());
             }
             if !supported {
-                pages.push(ArchivePage {
-                    name: name.to_vec(),
-                    member: None,
-                });
+                pages.push(ArchivePage { name, member: None });
                 continue;
             }
             let method = entry.compression_method();
@@ -108,7 +109,7 @@ impl Archive {
                 return Err(Error::Archive);
             }
             pages.push(ArchivePage {
-                name: name.to_vec(),
+                name,
                 member: Some(Member {
                     wayfinder: entry.wayfinder(),
                     method,
@@ -168,7 +169,7 @@ impl Archive {
         let local = entry
             .local_header(&mut buffer)
             .map_err(|_| Error::Archive)?;
-        if local.file_path().as_ref() != page.name
+        if local.file_path().as_ref() != page.name.as_ref()
             || local.flags() != member.flags
             || local.compression_method() != member.method
             || (!member.flags.has_data_descriptor()

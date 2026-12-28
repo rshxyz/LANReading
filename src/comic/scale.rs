@@ -252,11 +252,13 @@ fn resize_rows(
 
 fn accumulate(source: &[u8], scratch: &mut [[f32; 4]], weight: f32) {
     for (pixel, sum) in source.as_chunks::<4>().0.iter().zip(scratch) {
-        let alpha_weight = f32::from(pixel[3]) * weight;
-        for channel in 0..3 {
-            sum[channel] += f32::from(pixel[channel]) * alpha_weight;
+        // Convert the four channels together. The last lane accumulates
+        // alpha itself, so its multiplier is 1 rather than alpha again.
+        let [r, g, b, a] = pixel.map(f32::from);
+        let alpha_weight = a * weight;
+        for (total, value) in sum.iter_mut().zip([r, g, b, 1.0]) {
+            *total += value * alpha_weight;
         }
-        sum[3] += alpha_weight;
     }
 }
 
@@ -282,6 +284,28 @@ fn finish_row(scratch: &[[f32; 4]], columns: &[Weights], dest: &mut [u8]) {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn row_accumulation_matches_the_scalar_filter() {
+        for width in [1_usize, 2, 3, 4, 5, 31, 32, 33, 255, 256, 257, 4961] {
+            let source: Vec<u8> = (0..width * 4)
+                .map(|i| (i * 97 + i / 4 * 37) as u8)
+                .collect();
+            let mut actual = vec![[0.0_f32; 4]; width];
+            let mut expected = actual.clone();
+            for weight in [0.0, 0.03125, -0.13, 0.73, 1.0] {
+                accumulate(&source, &mut actual, weight);
+                for (pixel, sum) in source.as_chunks::<4>().0.iter().zip(&mut expected) {
+                    let alpha_weight = f32::from(pixel[3]) * weight;
+                    for channel in 0..3 {
+                        sum[channel] += f32::from(pixel[channel]) * alpha_weight;
+                    }
+                    sum[3] += alpha_weight;
+                }
+                assert_eq!(actual, expected, "width {width}, weight {weight}");
+            }
+        }
+    }
 
     #[test]
     fn large_intermediate_uses_rows_even_in_the_regular_worker() {

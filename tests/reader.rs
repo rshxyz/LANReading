@@ -430,6 +430,31 @@ fn cli_validation_keeps_paths_out_of_output_and_writes_no_profile_files() {
 }
 
 #[test]
+fn archive_names_survive_directory_buffer_reuse_and_sorting() {
+    let root = tempfile::tempdir().expect("create temporary directory");
+    let path = root.path().join("names.cbz");
+    let page = png(2, 3, [7, 8, 9, 255]);
+    // Together these names fill more than the decoder's reusable directory buffer.
+    let names: Vec<_> = (0..320)
+        .rev()
+        .map(|i| format!("pages/{i}/{}.png", "x".repeat(700)))
+        .collect();
+    let entries: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), page.as_slice()))
+        .collect();
+    archive(&path, &entries);
+    let comic = open(&path).expect("open archive");
+    assert_eq!(comic.page_count(), entries.len());
+    for index in [0, 1, 150, 319] {
+        assert_eq!(
+            comic.read_page(index).expect("read page").dimensions(),
+            (2, 3)
+        );
+    }
+}
+
+#[test]
 fn rejects_duplicate_zip_page_names() {
     let root = tempfile::tempdir().expect("create temporary directory");
     let path = root.path().join("duplicate.cbz");
