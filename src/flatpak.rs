@@ -83,6 +83,26 @@ fn parse_read_only_folder_grants(
     home: &Path,
     documents: Option<&Path>,
 ) -> Vec<PathBuf> {
+    parse_folder_grants(metadata, home, documents, true)
+}
+
+pub(crate) fn output_grants() -> Vec<PathBuf> {
+    if !in_application_sandbox() {
+        return Vec::new();
+    }
+    let (Some(home), Ok(info)) = (std::env::home_dir(), fs::read_to_string("/.flatpak-info"))
+    else {
+        return Vec::new();
+    };
+    parse_folder_grants(&info, &home, None, false)
+}
+
+fn parse_folder_grants(
+    metadata: &str,
+    home: &Path,
+    documents: Option<&Path>,
+    read_only: bool,
+) -> Vec<PathBuf> {
     let Some(filesystems) = metadata
         .lines()
         .skip_while(|line| *line != "[Context]")
@@ -98,7 +118,17 @@ fn parse_read_only_folder_grants(
     while let Some(ch) = chars.next() {
         match ch {
             ';' => {
-                if let Some(grant) = item.strip_suffix(":ro") {
+                // Flatpak normally omits the suffix for read/write grants.
+                let grant = if read_only {
+                    item.strip_suffix(":ro")
+                } else {
+                    let value = item
+                        .strip_suffix(":rw")
+                        .or_else(|| item.strip_suffix(":create"))
+                        .unwrap_or(&item);
+                    (!value.contains(':')).then_some(value)
+                };
+                if let Some(grant) = grant {
                     let path = Path::new(grant);
                     if grant == "xdg-documents" {
                         grants.extend(documents.map(Path::to_path_buf));
@@ -122,6 +152,15 @@ fn parse_read_only_folder_grants(
             }),
             value => item.push(value),
         }
+    }
+    if !read_only {
+        grants.retain(|path| {
+            path.parent().is_some()
+                && path != home
+                && !path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+        });
     }
     grants.sort_unstable();
     grants.dedup();
@@ -150,6 +189,15 @@ mod tests {
         assert_eq!(
             parse_read_only_folder_grants(info, Path::new("/example/home"), None),
             ["/comics", "/example/home/manga", "/read;only"].map(PathBuf::from),
+        );
+    }
+
+    #[test]
+    fn output_requires_an_explicit_folder_and_ignores_read_only_and_broad_grants() {
+        let info = "[Context]\nfilesystems=host;home;~/;!~/old;xdg-documents;/;/example/home;/source:ro;~/Converted;/data/output:rw;/other:create;~/../bad;/data/output;\n";
+        assert_eq!(
+            parse_folder_grants(info, Path::new("/example/home"), None, false),
+            ["/data/output", "/example/home/Converted", "/other"].map(PathBuf::from)
         );
     }
 

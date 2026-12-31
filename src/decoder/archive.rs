@@ -4,7 +4,7 @@ use crate::{
         MAX_ARCHIVE_ENTRIES, MAX_IMAGE_SIDE, MAX_PAGE_BYTES, MAX_PAGES, PageRaster, RasterTarget,
         STANDARD_IMAGE_PIXELS, fitted_dimensions, natural_cmp, scale_to_fit, visible_media,
     },
-    decoder::{DecoderLimit, MAX_COMPRESSED_PAGE_BYTES},
+    decoder::{ArchiveDecoder, DecoderLimit, MAX_COMPRESSED_PAGE_BYTES, decode_member},
 };
 use flate2::read::DeflateDecoder;
 use image::{ColorType, DynamicImage, ImageError, ImageFormat, ImageReader, error::LimitErrorKind};
@@ -21,7 +21,7 @@ use std::{
 
 mod png_rows;
 
-const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 const STANDARD_IMAGE_ALLOCATION: u64 = 256 * 1024 * 1024;
 const LARGE_IMAGE_ALLOCATION: u64 = 1024 * 1024 * 1024;
 
@@ -42,9 +42,8 @@ struct Member {
     crc: u32,
 }
 
-impl Archive {
-    pub(super) fn open(file: File) -> Result<Self> {
-        let size = regular_size(&file)?;
+impl ArchiveDecoder for Archive {
+    fn open(file: File, size: u64) -> Result<Self> {
         // All ZIP record lengths are at most three u16-sized fields plus the fixed header.
         let mut buffer = vec![0; 3 * usize::from(u16::MAX) + 46];
         let archive = ZipLocator::new()
@@ -134,19 +133,14 @@ impl Archive {
         Ok(Self { archive, pages })
     }
 
-    pub(super) fn media(&self) -> Vec<u8> {
+    fn media(&self) -> Vec<u8> {
         self.pages
             .iter()
             .map(|page| u8::from(page.member.is_some()))
             .collect()
     }
 
-    pub(super) fn read_page(
-        &self,
-        index: usize,
-        target: RasterTarget,
-        large: bool,
-    ) -> Result<PageRaster> {
+    fn read_page(&mut self, index: usize, target: RasterTarget, large: bool) -> Result<PageRaster> {
         let page = self.pages.get(index).ok_or(Error::Empty)?;
         let member = page.member.as_ref().ok_or(Error::UnsupportedPage)?;
         let size = member.wayfinder.uncompressed_size_hint();
@@ -179,25 +173,22 @@ impl Archive {
         {
             return Err(Error::Archive);
         }
-        let bytes = match member.method {
+        match member.method {
             CompressionMethod::STORE => {
-                read_page_bytes(entry.verifying_reader(entry.reader()), size)
+                decode_member(entry.verifying_reader(entry.reader()), size, target, large)
             }
-            CompressionMethod::DEFLATE => read_page_bytes(
+            CompressionMethod::DEFLATE => decode_member(
                 entry.verifying_reader(DeflateDecoder::new(entry.reader())),
                 size,
+                target,
+                large,
             ),
-            _ => return Err(Error::Archive),
+            _ => Err(Error::Archive),
         }
-        .map_err(|error| match error {
-            Error::Io(_) => Error::Archive,
-            other => other,
-        })?;
-        decode(bytes, target, large)
     }
 }
 
-fn safe_name(name: &[u8]) -> bool {
+pub fn safe_name(name: &[u8]) -> bool {
     let trimmed = name.strip_suffix(b"/").unwrap_or(name);
     !trimmed.is_empty()
         && !trimmed.iter().any(|&b| matches!(b, 0 | b'\\' | b':'))
@@ -206,7 +197,7 @@ fn safe_name(name: &[u8]) -> bool {
             .all(|part| !matches!(part, b"" | b"." | b".."))
 }
 
-fn regular_size(file: &File) -> Result<u64> {
+pub(super) fn regular_size(file: &impl std::os::fd::AsFd) -> Result<u64> {
     let flags = fcntl_getfl(file).map_err(io::Error::from)?;
     let stat = fstat(file).map_err(io::Error::from)?;
     if flags.intersection(OFlags::RWMODE | OFlags::PATH) != OFlags::RDONLY
@@ -231,7 +222,7 @@ fn check_page_bytes(bytes: u64) -> Result<()> {
     Ok(())
 }
 
-fn read_page_bytes(mut reader: impl Read, size: u64) -> Result<Vec<u8>> {
+pub(super) fn read_page_bytes(mut reader: impl Read, size: u64) -> Result<Vec<u8>> {
     check_page_bytes(size)?;
     // Read only the advertised size plus a probe to detect surplus and finish ZIP verification.
     let mut bytes = vec![0; size as usize];
@@ -265,7 +256,7 @@ fn png_dimension_limit(bytes: &[u8]) -> Option<DecoderLimit> {
     DecoderLimit::for_dimensions(width, height)
 }
 
-fn decode(bytes: Vec<u8>, target: RasterTarget, large: bool) -> Result<PageRaster> {
+pub(super) fn decode(bytes: Vec<u8>, target: RasterTarget, large: bool) -> Result<PageRaster> {
     let format = image_format(&bytes)?;
     let mut probe = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
     let mut limits = image::Limits::default();

@@ -32,6 +32,44 @@ use std::{
 mod archive;
 mod sandbox;
 
+pub use archive::{MAX_METADATA_BYTES, safe_name};
+
+/// Archive implementations run only inside the restricted decoder process.
+pub trait ArchiveDecoder: Sized {
+    fn open(file: File, size: u64) -> Result<Self>;
+    fn media(&self) -> Vec<u8>;
+    fn read_page(&mut self, index: usize, target: RasterTarget, large: bool) -> Result<PageRaster>;
+}
+
+/// Use the same bounded read, size check and image decoder for both archive formats.
+pub fn decode_member(
+    reader: impl Read,
+    size: u64,
+    target: RasterTarget,
+    large: bool,
+) -> Result<PageRaster> {
+    let bytes = archive::read_page_bytes(reader, size).map_err(|error| match error {
+        Error::Io(_) => Error::Archive,
+        other => other,
+    })?;
+    archive::decode(bytes, target, large)
+}
+
+pub const MAX_RAR_BYTES: u64 = 8 * 1024 * MIB;
+
+/// The converter receives only the read-only archive and an unnamed output file.
+pub fn restrict_converter() -> Result<u64> {
+    rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
+        .map_err(|_| Error::Sandbox)?;
+    let input = std::io::stdin();
+    let size = archive::regular_size(&input)?;
+    crate::flatpak::require_read_only(&input)?;
+    sandbox::limit(rustix::process::Resource::Fsize, MAX_RAR_BYTES)?;
+    sandbox::limit(rustix::process::Resource::Cpu, 300)?;
+    sandbox::restrict(WORKER_DATA_LIMIT)?;
+    Ok(size)
+}
+
 const OPEN_ARCHIVE: u8 = 1;
 const READ_PAGE: u8 = 2;
 const DECODE_IMAGE: u8 = 3;
@@ -52,6 +90,8 @@ pub enum DecoderLimit {
     ArchiveEntries,
     #[error("The archive index is larger than 32 MiB.")]
     ArchiveIndex,
+    #[error("The RAR archive declares more than 8 GiB of contents.")]
+    RarContents,
     #[error("The archive contains more than 10,000 image pages.")]
     PageCount,
     #[error("Image page file is {} > {} MiB limit.", mib(*.bytes), MAX_PAGE_BYTES / MIB)]
@@ -139,6 +179,7 @@ impl DecoderLimit {
             Self::ImageMemory => (14, None),
             Self::PageStreamBytes => (15, None),
             Self::LargeImageMemory => (18, None),
+            Self::RarContents => (20, None),
         }
     }
 
@@ -160,6 +201,7 @@ impl DecoderLimit {
             14 => Self::ImageMemory,
             15 => Self::PageStreamBytes,
             18 => Self::LargeImageMemory,
+            20 => Self::RarContents,
             _ => return Err(Error::DecoderReply),
         })
     }
@@ -494,6 +536,7 @@ impl Reply<'_> {
             3 => Err(Error::Image),
             5 => Err(Error::UnsafePath),
             16 => Err(Error::UnsupportedPage),
+            19 => Err(Error::SolidRar),
             LARGE_IMAGE_REQUIRED if allow_large_retry => Err(Error::LargeImage),
             status => Err(DecoderLimit::read(status, self)?.into()),
         }
@@ -547,6 +590,7 @@ fn write_response<T>(
                 Error::Image => 3,
                 Error::UnsafePath => 5,
                 Error::UnsupportedPage => 16,
+                Error::SolidRar => 19,
                 Error::LargeImage => LARGE_IMAGE_REQUIRED,
                 _ => 6,
             };
@@ -630,6 +674,10 @@ fn read_request(input: impl AsFd) -> Result<Option<(u8, Option<File>)>> {
 
 /// Worker entry point. No comic data is received before the sandbox is enforced.
 pub fn serve(large: bool) -> Result<()> {
+    serve_archive::<archive::Archive>(large)
+}
+
+pub fn serve_archive<A: ArchiveDecoder>(large: bool) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let data_limit = if large {
@@ -650,11 +698,13 @@ pub fn serve(large: bool) -> Result<()> {
     while let Some((tag, file)) = read_request(&input)? {
         match (tag, file) {
             (OPEN_ARCHIVE, Some(file)) if archive.is_none() => {
-                let result = archive::Archive::open(file).map(|opened| {
-                    let media = opened.media();
-                    archive = Some(opened);
-                    media
-                });
+                let result = archive::regular_size(&file)
+                    .and_then(|size| A::open(file, size))
+                    .map(|opened| {
+                        let media = opened.media();
+                        archive = Some(opened);
+                        media
+                    });
                 write_response(&mut output, result, |out, media| {
                     out.write_all(&(media.len() as u32).to_le_bytes())?;
                     out.write_all(&media)
@@ -664,7 +714,7 @@ pub fn serve(large: bool) -> Result<()> {
                 let mut index = [0; 4];
                 input.read_exact(&mut index)?;
                 let target = read_target(&mut input)?;
-                let result = archive.as_ref().ok_or(Error::Worker)?.read_page(
+                let result = archive.as_mut().ok_or(Error::Worker)?.read_page(
                     u32::from_le_bytes(index) as usize,
                     target,
                     large,

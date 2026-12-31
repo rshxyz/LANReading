@@ -1,20 +1,21 @@
 # LANReading
 
 An offline comic, manga, manhwa, and webtoon reader for Wayland on Linux.
-Open a CBZ or ZIP archive, or a folder of JPEG, PNG, WebP, or BMP pages.
+Open a CBZ, ZIP, CBR or RAR comic, or a folder of JPEG, PNG, WebP or BMP pages.
 
 Simple, secure, and private.\
 Made by Codex in [Rust](https://rust-lang.org/), built on the work of [egui](https://github.com/emilk/egui), [wgpu](https://github.com/gfx-rs/wgpu), and the wider open-source community.
 
 [Download](https://github.com/rshxyz/LANReading/releases/latest) · [Installation](#install-the-flatpak) · [Settings](#settings) · [Security](#security-measures) · [Architecture](#architecture) · [Changelog](CHANGELOG.md)
 
-LANReading opens comics read-only and uses a sandbox to parse archives and decode images. Pages and thumbnails stay in memory.
+LANReading opens comics read-only and uses a sandbox to parse archives and decode images. Reader pages and thumbnails stay in memory.
 
 LANReading saves your preferences automatically. It saves your folder list and reading positions only if you enable those options.
 
 - **Library** finds archives and image folders in your library and its subfolders. Bundled fonts display Japanese and Korean filenames.
 - **Reader** fits large pages to the window and lets you zoom up to the source resolution, within graphics limits.
 - **Benchmark Reader** shows the source page alongside the results of two downsamplers. Each panel shows its resolution and load time in milliseconds, including decoding and any resizing.
+- **[Conversion](#convert-a-cbr-or-rar)** copies supported image pages into a new CBZ. The original stays unchanged.
 
 ## Screenshots
 
@@ -54,13 +55,32 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 No folders are shared by default. Replace `$HOME/Comics` with your comics folder.
 
 ```sh
-flatpak install --user --bundle ./LANReading-1.0.17-x86_64.flatpak
+flatpak install --user --bundle ./LANReading-1.0.19-x86_64.flatpak
 flatpak override --user --filesystem="$HOME/Comics:ro" org.local.LANReading
 ```
 
 To grant access in **Flatseal**, skip the second command. Under **LANReading → Filesystem → Other files**, add the full folder path with `:ro` at the end.
 
 Open LANReading and choose **Add library folder → Locations**. Select the folder and click **Add this folder**.
+
+### Read a CBR or RAR
+
+Use **Open comic…** or choose a comic in Library or Benchmark Library. Only the read-only source folder is needed. LANReading indexes the archive, loads individual pages into memory and keeps reading positions under the original filename. It creates no CBZ.
+
+Direct reading supports single-volume, unencrypted, non-solid archives that the Flatpak runtime can decode. A solid archive can require decompressing earlier pages to reach a later one. LANReading directs these archives to **Conversion**.
+
+### Convert a CBR or RAR
+
+Use this optional tab for a permanent CBZ copy, including supported solid RAR archives.
+
+1. Keep the source folder read-only (`:ro`). Create a separate local folder for converted comics.
+2. In **Flatseal → LANReading → Filesystem → Other files**, add the full output folder path with `:rw`. Restart LANReading. This grants the entire app write access to that folder.
+3. Open **Conversion**, choose one CBR or RAR, select the output folder and click **Convert to CBZ**.
+4. Move the new CBZ into your read-only library using your file manager. Click **Refresh** in Library.
+
+LANReading copies visible JPEG, PNG, WebP and BMP pages with their original bytes and embedded metadata. It skips other files. Each copied page must decode before the CBZ is saved. Cancellation or a failed check discards the unfinished file. Existing files are never overwritten.
+
+Use a single-volume, unencrypted archive and a local output filesystem that supports unnamed temporary files, such as ext4 or Btrfs. Some RAR compression methods and filenames are unsupported.
 
 ## Session behavior
 
@@ -70,6 +90,7 @@ Open LANReading and choose **Add library folder → Locations**. Select the fold
 - **Library** and **Benchmark Library** share the current search and folder filter. Search starts blank after a restart.
 - **Browse** and **Startup folder** list **All folders** first, then the libraries you added, then their subfolders. Each group sorts by name.
 - **Benchmark Reader** keeps its place and zoom when you switch views.
+- **Conversion** keeps running when you switch views. The selected source and destination stay in memory for this session.
 - To open a comic at launch, pass its path after `flatpak run org.local.LANReading//stable`. For cache flags and diagnostic commands, see [Developer launch options](#developer-launch-options).
 
 Click the app name to go back to Library. Drag the title bar or its text buttons to move the window. Double-click the blank area to maximize or restore.
@@ -80,7 +101,7 @@ Saved library folders are scanned at startup. **Refresh** scans the folder selec
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+O | Open a comic |
+| Ctrl+O | Open a comic. In Conversion, choose a CBR or RAR source. |
 | Ctrl+Left / Ctrl+Right | Previous or next comic in the current library results, in the selected sort order |
 | R | Open a different random comic from the selected folder and its subfolders, or from every library when **All folders** is selected. The search text has no effect. |
 | E | Go back one random jump in Reader, returning to the comic and page you left. Each window remembers up to five jumps in memory. |
@@ -201,16 +222,17 @@ LANReading treats comics and images as untrusted input.
 | Component | Access and responsibilities |
 | --- | --- |
 | Flatpak | Allows Wayland and graphics access. Network access is disabled. No library folders are shared by default. |
-| Main application | Can read files throughout each shared folder, even if they never appear in your library. Share only your comics folder as read-only (`:ro`). |
+| Main application | Can read files throughout each shared folder, even if they never appear in your library. Keep comics read-only (`:ro`). Only grant write access to a separate output folder if you use Conversion. |
+| Conversion worker | Receives one read-only archive and one unnamed output file. It cannot open paths or create sockets. |
 | Decoder workers | Receive individual read-only files from the app. They parse archives and decode pages without permission to open other files or create sockets. |
 | Storage | Preferences are saved automatically. Saving library folders and reading positions is optional and disabled by default. [Saved data](#data-stored-on-disk) stays in local, unencrypted JSON files with access restricted to your Linux account. |
 | Host system | LANReading relies on the Linux kernel, desktop, graphics drivers, Flatpak runtime and host memory allocator. |
 
 LANReading requires a read-only mount for comics. A per-file portal grant is insufficient. Saved folders reopen without following symlinks.
 
-Workers require Landlock ABI 6 and seccomp before accepting a file. Seccomp rejects `PROT_EXEC` in `mmap` and `mprotect`. The app and workers disable core dumps.
+Workers require Landlock ABI 6 and seccomp before parsing any file. Seccomp rejects `PROT_EXEC` in `mmap` and `mprotect`. The app and workers disable core dumps.
 
-ZIP and CBZ pages load in memory. Workers reject unsafe paths, symlinks and duplicate names. They check headers, sizes and CRCs as each page loads.
+Archive workers reject unsafe paths, links and duplicate names. ZIP and CBZ workers check page headers, sizes and CRCs. RAR and CBR workers use the runtime’s `libarchive` RAR readers and check page names, declared sizes and extracted byte counts. All formats use the same image decoder and page limits.
 
 The project has not published an independent security audit.
 
@@ -229,6 +251,8 @@ These limits apply per worker. Total app memory also includes the interface, tex
 | --- | --- |
 | Comic | 10,000 pages |
 | ZIP archive | 20,000 entries, 32 MiB index |
+| RAR archive | 20,000 entries, 32 MiB name budget including overhead, 8 GiB total declared data |
+| Optional CBZ conversion | 8 GiB output. Repacking has a 512 MiB Linux data limit and a five-minute timeout. Page verification uses the decoder limits above. |
 | Encoded image | 64 MiB per page and 64 MiB per compressed ZIP entry |
 | Source dimensions | 32,768 px per side and 121,500,000 pixels total (9,000 × 13,500 in either orientation) |
 | Output texture | 8,192 px per side or the graphics limit, whichever is lower |
@@ -241,10 +265,13 @@ These limits apply per worker. Total app memory also includes the interface, tex
 flowchart TD
     files["Read-only comic folders"]
     subgraph app["LANReading Flatpak"]
-        ui["Main process · egui, Library, Reader and Benchmark"]
+        ui["Main process · egui, Library, Reader, Benchmark and Conversion"]
+        converter["Optional RAR conversion worker"]
+        ui -->|Read-only source and unnamed output| converter
+        converter -->|CBZ for verification| ui
         storage["Local JSON files"]
         subgraph workers["Sandboxed CPU decoding and downsampling"]
-            regular["Regular worker · pages and covers"]
+            regular["ZIP, RAR or image worker · pages and covers"]
             large["Temporary worker · one large page"]
         end
         renderer["wgpu · Vulkan"]
@@ -254,13 +281,16 @@ flowchart TD
         ui -->|Textures| renderer
     end
     files --> ui
+    ui -->|Save after verification| output["Optional writable output folder"]
     renderer --> display["Wayland display"]
 ```
 
-Workers accept only read-only regular files passed over a Unix socket. They parse archives and return RGBA pixels. The app checks dimensions and buffer sizes before uploading textures.
+Decoder workers accept only read-only regular files passed over a Unix socket. They parse archives and return RGBA pixels. The app checks dimensions and buffer sizes before uploading textures.
 
 | Component | Behavior |
 | --- | --- |
+| [CBR and RAR](src/bin/lanreading-rar/archive.rs) | A dedicated decoder reads archive headers and loads requested pages. It reuses its position for forward reads. Backward jumps can require scanning earlier headers again. |
+| [Conversion](src/conversion.rs) | An isolated [worker](src/bin/lanreading-rar/main.rs) repacks image pages. The app checks the CBZ in a separate decoder before giving the file its final name. |
 | [Reader](src/desktop/page_cache.rs) | Reuses a worker per comic. A jump to an uncached page can interrupt a preload. Turning to the page already loading lets it finish. |
 | [Large pages](src/decoder.rs) | Each app instance decodes one large page at a time. Large-page preloading extends one page or spread in each direction. |
 | [PNG](src/decoder/archive/png_rows.rs) | Large static, noninterlaced images decode row by row. |
@@ -268,7 +298,7 @@ Workers accept only read-only regular files passed over a Unix socket. They pars
 | [Covers](src/desktop.rs) | Library and Benchmark Library share up to 300 covers, each at most 192 px per side. Regular covers preload in batches of 10, including while you read. |
 | Oversized covers | Above 33,554,432 source pixels, only covers visible in the grid can use the large decoder. Scrolling a cover out of view or leaving the grid cancels its decode. Returning to it retries the load. |
 
-The decoder inherits `LD_PRELOAD` when set. The Flatpak disables Mesa’s shader disk cache. LANReading omits Linux AT-SPI screen-reader integration.
+Each worker inherits `LD_PRELOAD` when set. The Flatpak disables Mesa’s shader disk cache. LANReading omits Linux AT-SPI screen-reader integration.
 
 [Library](src/library.rs) · [Comic loader](src/comic.rs) · [Storage](src/state.rs)
 
@@ -279,11 +309,13 @@ The decoder inherits `LD_PRELOAD` when set. The Flatpak disables Mesa’s shader
 | Interface | `eframe`, `egui` | Manage the Wayland window and draw the interface |
 | Rendering | `wgpu` | Display pages and the interface using Vulkan |
 | Images | `image`, `png` | Decode and resize pages, including row-by-row decoding for large, noninterlaced static PNGs |
-| Archives | `rawzip`, `flate2` | Read CBZ and ZIP entries and decompress Deflate data in memory |
-| Sandbox | `landlock`, `seccompiler` | Restrict decoder access to files, networks and system calls |
+| Archives | `rawzip`, `flate2` | Read CBZ and ZIP entries, decompress Deflate data in memory and write CBZ files |
+| Sandbox | `landlock`, `seccompiler` | Restrict worker access to files, networks and system calls |
 | Linux | `rustix`, `libc` | Pass file descriptors between processes and enforce resource limits |
 | Storage | `serde`, `serde_json`, `tempfile` | Read and write JSON and replace saved files atomically |
 | Errors | `thiserror` | Define application errors and their messages |
+
+Only the RAR worker links to `libarchive` from the Freedesktop runtime. It runs in either read-only decoding mode or explicit conversion mode.
 
 `eframe` brings in `egui`. Tests use `zip` to create sample archives.
 See [Cargo.toml](Cargo.toml) for direct dependencies and [Cargo.lock](Cargo.lock) for exact versions.
@@ -314,7 +346,7 @@ scripts/sdk-cargo test --offline --locked
 ### Installed Flatpak checks
 
 Run `scripts/build-flatpak` to build `dist/LANReading-<version>-<arch>.flatpak` locally.
-Run `scripts/check-flatpak BUNDLE` to verify permissions, the decoder, and a fresh profile in a disposable installation. Add `--wayland-smoke` for an automated software Vulkan check or `--desktop` to try the picker and reader yourself.
+Run `scripts/check-flatpak BUNDLE` to verify permissions, ZIP and RAR reading, conversion and a fresh profile in a disposable installation. Add `--wayland-smoke` for an automated software Vulkan check or `--desktop` to try the picker and reader yourself.
 
 ### Prepare a GitHub release
 

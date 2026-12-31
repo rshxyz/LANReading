@@ -31,6 +31,7 @@ use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
 mod cache_experiment;
+mod conversion;
 mod file_picker;
 mod library_view;
 mod page_cache;
@@ -566,6 +567,7 @@ fn finish_enabling_disk_saving(
 
 #[derive(Clone, Copy)]
 enum Pick {
+    Conversion,
     Archive,
     ImageFolder,
     Library,
@@ -583,6 +585,7 @@ impl Pick {
 
     fn title(self) -> &'static str {
         match self {
+            Self::Conversion => "Choose a CBR or RAR file",
             Self::Archive => "Open a comic",
             Self::ImageFolder => "Open a folder of images",
             Self::Library => "Add a library folder",
@@ -950,6 +953,7 @@ pub struct ReaderApp {
     settings_open: bool,
     about: bool,
     benchmark: ScalerBenchmark,
+    conversion: conversion::Conversion,
     show_full_path: bool,
     confirm_clear: bool,
     notice: Option<String>,
@@ -1150,6 +1154,7 @@ impl ReaderApp {
             settings_open: false,
             about: false,
             benchmark: ScalerBenchmark::new(settings.benchmark),
+            conversion: conversion::Conversion::default(),
             show_full_path: settings.privacy.show_full_path,
             confirm_clear: false,
             notice,
@@ -1236,6 +1241,7 @@ impl ReaderApp {
 
     fn select_path(&mut self, ctx: &egui::Context, purpose: Pick, path: PathBuf) {
         match purpose {
+            Pick::Conversion => self.conversion.select(path),
             Pick::Library => match library::canonical_root(&path) {
                 Ok(path)
                     if self.roots.len() >= library::MAX_LIBRARY_ROOTS
@@ -1773,11 +1779,17 @@ impl ReaderApp {
     }
 
     fn advance_covers(&mut self, ctx: &egui::Context) {
-        if !self.library_browser_active() || ctx.input(|i| i.viewport().visible() == Some(false)) {
+        if self.conversion.active
+            || !self.library_browser_active()
+            || ctx.input(|i| i.viewport().visible() == Some(false))
+        {
             self.cancel_large_cover();
         }
         self.poll_covers(ctx);
-        if !self.thumbnail_view_enabled || self.foreground_decode_pending() {
+        if self.conversion.running()
+            || !self.thumbnail_view_enabled
+            || self.foreground_decode_pending()
+        {
             self.stop_cover_batch();
             return;
         }
@@ -1827,7 +1839,8 @@ impl ReaderApp {
 
     fn header(&mut self, ui: &mut egui::Ui) -> HeaderLayout {
         let navigation = self.library_browser_active() || !self.hidden_bars.navigation;
-        let divider = self.benchmark.is_browsing()
+        let divider = self.conversion.active
+            || self.benchmark.is_browsing()
             || (!self.library_active()
                 && self.hidden_bars.reader
                 && (self.hidden_bars.filename || self.active_comic_path().is_none()));
@@ -1839,6 +1852,10 @@ impl ReaderApp {
                     if narrow {
                         ui.horizontal_wrapped(|ui| self.navigation_primary(ui));
                     } else {
+                        // Leave the window drag area and all three caption buttons intact.
+                        if ui.available_width() < 1070.0 {
+                            ui.spacing_mut().button_padding.x = 3.0;
+                        }
                         self.navigation_bar(ui, Self::navigation_controls);
                     }
                 }
@@ -2153,9 +2170,21 @@ impl ReaderApp {
         if ui.button("About").clicked() {
             self.about = true;
         }
-        if self.benchmark.settings.disabled {
-            return;
+        if !self.benchmark.settings.disabled {
+            self.benchmark_buttons(ui);
         }
+        if ui
+            .add_enabled(
+                !self.picking_path(),
+                Button::new("Conversion").selected(self.conversion.active),
+            )
+            .clicked()
+        {
+            self.open_conversion(ui.ctx());
+        }
+    }
+
+    fn benchmark_buttons(&mut self, ui: &mut egui::Ui) {
         let width = [BENCHMARK_LIBRARY_LABEL, BENCHMARK_READER_LABEL]
             .map(|label| toolbar_text_width(ui, label, egui::TextStyle::Button))
             .iter()
@@ -2185,6 +2214,7 @@ impl ReaderApp {
             {
                 self.cancel_page_job();
                 self.stop_cover_batch();
+                self.conversion.active = false;
                 self.benchmark.compare();
             }
         });
@@ -2332,7 +2362,7 @@ impl ReaderApp {
                 } else if self.folders.is_empty() {
                     "Library folders are unavailable."
                 } else {
-                    "No CBZ/ZIP comics or image folders found."
+                    "No CBZ, ZIP, CBR, RAR or image folders found."
                 };
                 inset_label(ui, egui::Label::new(text));
             }
@@ -2873,9 +2903,10 @@ impl ReaderApp {
             ui.weak(concat!("Version ", env!("CARGO_PKG_VERSION"), " · ", env!("CARGO_PKG_LICENSE")));
             ui.label(env!("CARGO_PKG_DESCRIPTION"));
             ui.weak("Renderer · wgpu (Vulkan)");
+            ui.weak("CBR and RAR · libarchive (Flatpak runtime)");
             ui.add_space(6.0);
             ui.strong("Security");
-            ui.label("Share a comics folder read-only using Flatseal or the Flatpak CLI. No library folders are shared by default. An isolated Landlock and seccomp decoder accepts only read-only regular files and enforces archive and image limits.");
+            ui.label("Share a comics folder read-only using Flatseal or the Flatpak CLI. No library folders are shared by default. An isolated Landlock and seccomp decoder accepts only read-only regular files and enforces archive and image limits. Conversion uses a separate sandbox and requires a writable output folder.");
             ui.add_space(6.0);
             ui.strong("Privacy");
             ui.label("Saving library folders and reading positions is opt-in. Pages and cover previews stay in memory. The app uses no network or telemetry.");
@@ -2914,7 +2945,7 @@ impl ReaderApp {
     fn show_content(&mut self, ui: &mut egui::Ui, benchmark_viewport: Option<ReaderViewport>) {
         let previous = self.benchmark.settings;
         let mut panel = CentralPanel::default();
-        if self.library_active() || self.benchmark.is_open() {
+        if self.library_browser_active() || self.benchmark.is_open() {
             panel = panel
                 .frame(egui::Frame::central_panel(ui.style()).inner_margin(TOOLBAR_SIDE_MARGIN));
         } else if self.comic.is_some() {
@@ -2922,7 +2953,10 @@ impl ReaderApp {
         }
         let choose = panel
             .show(ui, |ui| {
-                if self.benchmark.is_browsing() {
+                if self.conversion.active {
+                    self.conversion_view(ui);
+                    false
+                } else if self.benchmark.is_browsing() {
                     ui.push_id("benchmark-library", |ui| self.library(ui));
                     false
                 } else if let Some(viewport) = benchmark_viewport {
@@ -3219,7 +3253,9 @@ impl eframe::App for ReaderApp {
                 .next()
         });
         if let Some(path) = path {
-            if self.benchmark.is_open() {
+            if self.conversion.active {
+                self.conversion.select(path);
+            } else if self.benchmark.is_open() {
                 self.stop_cover_batch();
                 self.benchmark
                     .load(ctx, OpenSource::Selected(path), self.skip_unsupported_media);
@@ -3255,6 +3291,7 @@ impl eframe::App for ReaderApp {
     }
 
     fn on_exit(&mut self) {
+        self.conversion.cancel();
         self.cancel_page_job();
         if self.flush_progress().is_err() {
             eprintln!("Could not save reading positions.");

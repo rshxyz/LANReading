@@ -114,6 +114,24 @@ with zipfile.ZipFile(fixture, "w", compression=zipfile.ZIP_DEFLATED) as comic:
 with zipfile.ZipFile(fixture.parent / "damaged.cbz", "w", compression=zipfile.ZIP_DEFLATED) as comic:
     comic.write(images / "1.png", "1.png")
     comic.writestr("2.png", b"damaged page")
+
+# Single-volume RAR5 with stored pages. No external RAR tool is required.
+def vint(n):
+    return bytes([n]) if n < 128 else bytes([128 | (n & 127)]) + vint(n >> 7)
+
+def header(body):
+    data = vint(len(body)) + body
+    return struct.pack("<I", zlib.crc32(data)) + data
+
+rar = b"Rar!\x1a\x07\x01\x00" + header(bytes([1, 0, 0]))
+for name, data in [("漫画/1.png", (images / "1.png").read_bytes()),
+                   ("만화/2.png", (images / "2.png").read_bytes()),
+                   ("info.txt", b"ignored")]:
+    name = name.encode()
+    rar += header(bytes([2, 2]) + vint(len(data)) + vint(4) + vint(len(data))
+                  + vint(0o100644) + struct.pack("<I", zlib.crc32(data))
+                  + vint(0) + vint(1) + vint(len(name)) + name) + data
+(fixture.parent / "sample.cbr").write_bytes(rar + header(bytes([5, 0, 0])))
 PY
 
 read_mount=(--filesystem="$library:ro")
@@ -189,6 +207,38 @@ printf 'Archive and image folder opened on a read-only mount with LD_PRELOAD uns
 run_session damaged "$library/damaged.cbz" "${read_mount[@]}" --unset-env=LD_PRELOAD
 printf 'The first damaged page reports a page number without a path or profile writes.\n'
 
+# No writable output grant is present. Direct reading must not create a CBZ.
+run_session check "$library/sample.cbr" "${read_mount[@]}" --unset-env=LD_PRELOAD
+if ((${#allocator_options[@]})); then
+    run_session check "$library/sample.cbr" "${read_mount[@]}" "${allocator_options[@]}"
+fi
+test ! -e "$library/sample.cbz"
+printf 'Direct CBR reading passed on a read-only mount without a saved copy.\n'
+
+# The converter consumes an already-open descriptor. Exercise the installed
+# sandbox and runtime library, then verify the new archive using the decoder.
+isolated_flatpak run --die-with-parent "${read_mount[@]}" --unset-env=LD_PRELOAD \
+    --command=sh "$ref" -eu -c 'exec /app/bin/lanreading-rar --convert < "$1"' sh "$library/sample.cbr" \
+    >"$library/converted.cbz"
+python3 - "$library" <<'PY'
+from pathlib import Path
+import sys
+import zipfile
+
+library = Path(sys.argv[1])
+with zipfile.ZipFile(library / "converted.cbz") as comic:
+    assert comic.namelist() == ["漫画/1.png", "만화/2.png"]
+    for name in comic.namelist():
+        assert comic.read(name) == (library / "images" / Path(name).name).read_bytes()
+PY
+run_session check "$library/converted.cbz" "${read_mount[@]}" --unset-env=LD_PRELOAD
+if isolated_flatpak run --die-with-parent --filesystem="$library:rw" --unset-env=LD_PRELOAD \
+    --command=sh "$ref" -eu -c 'exec /app/bin/lanreading-rar --convert < "$1"' sh "$library/sample.cbr" >/dev/null; then
+    printf 'The converter accepted a writable source mount.\n' >&2
+    exit 1
+fi
+printf 'RAR conversion preserved image bytes, skipped non-pages and refused writable sources.\n'
+
 home_fixture_dir=$(mktemp -d "$HOME/.lanreading-flatpak-check.XXXXXXXX")
 documents_dir="$home_fixture_dir/Comic shelf"
 host_config="$check_dir/host-config"
@@ -236,6 +286,7 @@ assert_refused() {
     fi
 }
 assert_refused "$fixture" --filesystem="$library:rw"
+assert_refused "$library/sample.cbr" --filesystem="$library:rw"
 assert_refused "$library/images" --filesystem="$library:rw"
 for write_access in --allow-write --forbid-write; do
     folder=$(flatpak document-export --unique --transient --app="$app" \
@@ -251,26 +302,29 @@ printf 'Writable mounts and both types of document grants were rejected.\n'
 run_session check "$fixture" "${read_mount[@]}" --unset-env=LD_PRELOAD
 printf 'A read-only library remains readable after relaunch.\n'
 
-set +e
-failure=$(systemd-run --user --wait --pipe --quiet --collect \
-    -p NoNewPrivileges=yes -p 'SystemCallFilter=~landlock_create_ruleset' \
-    -p SystemCallErrorNumber=EPERM --setenv="FLATPAK_USER_DIR=$installation" \
-    --setenv=DBUS_SESSION_BUS_ADDRESS --setenv=XDG_RUNTIME_DIR \
-    "$(command -v flatpak)" --user run --die-with-parent "${read_mount[@]}" --unset-env=LD_PRELOAD --command=sh \
-    "$ref" -c 'exec /app/bin/lanreading --check "$1"' sh "$fixture" 2>&1)
-status=$?
-set -e
-if [[ $status != 1 || $failure != 'The isolated comic decoder could not enforce its sandbox.' ]]; then
-    printf 'The installed decoder did not report the expected Landlock failure.\n%s\n' "$failure" >&2
-    exit 1
-fi
-printf 'Installed decoder stops when Landlock setup is denied.\n'
+for sample in "$fixture" "$library/sample.cbr"; do
+    set +e
+    failure=$(systemd-run --user --wait --pipe --quiet --collect \
+        -p NoNewPrivileges=yes -p 'SystemCallFilter=~landlock_create_ruleset' \
+        -p SystemCallErrorNumber=EPERM --setenv="FLATPAK_USER_DIR=$installation" \
+        --setenv=DBUS_SESSION_BUS_ADDRESS --setenv=XDG_RUNTIME_DIR \
+        "$(command -v flatpak)" --user run --die-with-parent "${read_mount[@]}" --unset-env=LD_PRELOAD --command=sh \
+        "$ref" -c 'exec /app/bin/lanreading --check "$1"' sh "$sample" 2>&1)
+    status=$?
+    set -e
+    if [[ $status != 1 || $failure != 'The isolated comic decoder could not enforce its sandbox.' ]]; then
+        printf 'The installed decoder did not report the expected Landlock failure.\n%s\n' "$failure" >&2
+        exit 1
+    fi
+done
+printf 'Installed ZIP and RAR decoders stop when Landlock setup is denied.\n'
 
 run_session no-wayland "" --unset-env=LD_PRELOAD --nosocket=wayland
 printf 'A missing Wayland session returns a concise error.\n'
 
 if $wayland_smoke; then
     run_session wayland "$fixture" "${read_mount[@]}" --unset-env=LD_PRELOAD --nodevice=dri
+    run_session wayland "$library/sample.cbr" "${read_mount[@]}" --unset-env=LD_PRELOAD --nodevice=dri
     printf 'Wayland configured a window and received a frame with DRI disabled.\n'
 fi
 

@@ -2,9 +2,9 @@ use super::{Job, Pick};
 use eframe::egui::{self, Button, Key, ScrollArea};
 use lanreading::{
     Result,
-    comic::archive_path,
+    comic::{archive_path, rar_path},
     flatpak::read_only_folder_grants,
-    library::{DirectoryListing, browse_directory, canonical_root},
+    library::{DirectoryListing, browse_matching, canonical_root},
 };
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,16 @@ pub(super) struct FilePicker {
     location: String,
     scan: Option<Job<Result<DirectoryListing>>>,
     listing: Option<Result<DirectoryListing>>,
+}
+
+impl Pick {
+    fn accepts_file(self, path: &Path) -> bool {
+        match self {
+            Self::Conversion => rar_path(path),
+            Self::Archive | Self::Benchmark => archive_path(path),
+            _ => false,
+        }
+    }
 }
 
 impl FilePicker {
@@ -67,9 +77,9 @@ impl FilePicker {
         self.location = directory.to_string_lossy().into_owned();
         self.directory = directory.clone();
         self.listing = None;
-        let include_archives = !self.purpose.directory();
+        let purpose = self.purpose;
         self.scan = Some(Job::start(ctx, move || {
-            browse_directory(&directory, include_archives)
+            browse_matching(&directory, |file| purpose.accepts_file(file))
         }));
     }
 
@@ -180,7 +190,7 @@ impl FilePicker {
             );
             let path = Path::new(&self.location);
             let submit = ready && path.is_absolute();
-            let open_file = !self.purpose.directory() && archive_path(path);
+            let open_file = self.purpose.accepts_file(path);
             let label = if open_file { "Open" } else { "Go" };
             if ui.add_enabled(submit, Button::new(label)).clicked() || (submit && enter) {
                 action = Some(if open_file {
@@ -351,7 +361,14 @@ mod tests {
         let comic = shelf.join(&filename);
         fs::write(&comic, []).expect("create archive entry");
 
-        for purpose in [Pick::Archive, Pick::Library] {
+        let rar = shelf.join("Volume 1.CbR");
+        fs::write(&rar, []).expect("create RAR entry");
+        for purpose in [
+            Pick::Archive,
+            Pick::Library,
+            Pick::Benchmark,
+            Pick::Conversion,
+        ] {
             let ctx = egui::Context::default();
             let mut picker = FilePicker::new(&ctx, purpose, root.path().into());
             if matches!(purpose, Pick::Library) {
@@ -376,6 +393,14 @@ mod tests {
                     let (_, output) = frame(&mut picker, &ctx, vec![]);
                     label_position(&output, "No subfolders to browse. You can add this folder.");
                     ("Add this folder", &shelf)
+                }
+                Pick::Conversion | Pick::Benchmark => {
+                    assert_eq!(
+                        purpose.accepts_file(&comic),
+                        matches!(purpose, Pick::Benchmark)
+                    );
+                    assert!(purpose.accepts_file(Path::new("another.RAR")));
+                    ("Volume 1.CbR", &rar)
                 }
                 _ => ("Manga test \u{fffd}.cbz", &comic),
             };

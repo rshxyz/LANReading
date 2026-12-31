@@ -74,12 +74,13 @@ fi
 scripts/sdk-cargo build "${cargo_options[@]}" --release
 binary_dir="$LANREADING_TARGET_DIR/release"
 if $release && LC_ALL=C grep -aqE '/((var/)?home|Users)/[[:alnum:]_.-]+/' \
-    "$binary_dir/lanreading" "$binary_dir/lanreading-decoder"; then
+    "$binary_dir/lanreading" "$binary_dir/lanreading-decoder" "$binary_dir/lanreading-rar"; then
     printf 'A release executable contains a home-directory path.\n' >&2
     exit 1
 fi
 flatpak build-init "$staging/app" "$app" org.freedesktop.Sdk org.freedesktop.Platform "$runtime"
 install -Dm755 "$binary_dir/lanreading" "$staging/app/files/bin/lanreading"
+install -Dm755 "$binary_dir/lanreading-rar" "$staging/app/files/bin/lanreading-rar"
 install -Dm755 "$binary_dir/lanreading-decoder" "$staging/app/files/bin/lanreading-decoder"
 for pair in desktop:applications metainfo.xml:metainfo; do
     extension=${pair%:*}

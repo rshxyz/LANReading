@@ -49,7 +49,7 @@ fn check_inherited_fds() -> Result<()> {
     Ok(())
 }
 
-fn limit(resource: Resource, wanted: u64) -> Result<()> {
+pub(super) fn limit(resource: Resource, wanted: u64) -> Result<()> {
     let current = getrlimit(resource);
     let value = current.current.map_or(wanted, |value| wanted.min(value));
     setrlimit(

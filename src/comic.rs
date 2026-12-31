@@ -121,7 +121,7 @@ impl FileStamp {
         }
     }
 
-    fn verify(self, file: &File) -> Result<()> {
+    pub(crate) fn verify(self, file: &File) -> Result<()> {
         if self != Self::new(&file.metadata()?) {
             return Err(Error::SourceChanged);
         }
@@ -158,7 +158,11 @@ fn media_support(path: &Path) -> Option<bool> {
 }
 
 pub fn archive_path(path: &Path) -> bool {
-    matches!(extension(path).as_str(), "cbz" | "zip")
+    matches!(extension(path).as_str(), "cbz" | "zip" | "cbr" | "rar")
+}
+
+pub fn rar_path(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "cbr" | "rar")
 }
 
 fn extension(path: &Path) -> String {
@@ -168,7 +172,7 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-pub(crate) fn visible_media(name: &str) -> Option<bool> {
+pub fn visible_media(name: &str) -> Option<bool> {
     if name
         .split('/')
         .any(|p| p.starts_with('.') || p == "__MACOSX")
@@ -205,8 +209,15 @@ impl Comic {
         Self::from_file(path.to_path_buf(), directory, executable)
     }
 
-    fn from_file(path: PathBuf, file: File, executable: &Path) -> Result<Self> {
+    pub(crate) fn from_file(path: PathBuf, file: File, executable: &Path) -> Result<Self> {
         let metadata = file.metadata()?;
+        // All retries, covers and large pages must use the same archive format.
+        // A directory named something.cbr is still a folder of images.
+        let executable = if metadata.is_file() && rar_path(&path) {
+            executable.with_file_name("lanreading-rar")
+        } else {
+            executable.to_path_buf()
+        };
         let (source, media, worker) = if metadata.is_dir() {
             let mut pages = Vec::new();
             let entries = Dir::read_from(&file).map_err(io::Error::from)?;
@@ -246,7 +257,7 @@ impl Comic {
             )
         } else if metadata.is_file() && archive_path(&path) {
             let stamp = FileStamp::new(&metadata);
-            let mut worker = Worker::start(executable)?;
+            let mut worker = Worker::start(&executable)?;
             let media = worker.open_archive(&file);
             stamp.verify(&file)?;
             (Source::Archive { file, stamp }, media?, Some(worker))
@@ -267,7 +278,7 @@ impl Comic {
             supported_pages,
             skip_unsupported_media: true,
             source,
-            executable: executable.to_path_buf(),
+            executable,
             worker: Mutex::new(worker),
         })
     }
@@ -487,7 +498,7 @@ impl Comic {
     }
 }
 
-const FILE_FLAGS: OFlags = OFlags::RDONLY
+pub(crate) const FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK);

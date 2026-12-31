@@ -278,6 +278,10 @@ pub struct DirectoryListing {
 }
 
 pub fn browse_directory(path: &Path, include_archives: bool) -> Result<DirectoryListing> {
+    browse_matching(path, |p| include_archives && archive_path(p))
+}
+
+pub fn browse_matching(path: &Path, accepts: impl Fn(&Path) -> bool) -> Result<DirectoryListing> {
     if !path.is_absolute() {
         return Err(Error::UnsafePath);
     }
@@ -301,7 +305,7 @@ pub fn browse_directory(path: &Path, include_archives: bool) -> Result<Directory
             continue;
         }
         let relative = Path::new(name);
-        let archive = include_archives && archive_path(relative);
+        let archive = accepts(relative);
         if !archive && !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
             continue;
         }

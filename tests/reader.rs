@@ -932,7 +932,7 @@ fn library_uses_only_selected_folders_and_sorts_by_name_and_size() {
     let second = series.join("Issue 2.zip");
     fs::write(&first, [0; 3]).expect("write first entry");
     fs::write(&second, [0; 5]).expect("write second entry");
-    fs::write(series.join("Excluded.cbr"), [0; 9]).expect("write excluded entry");
+    fs::write(series.join("Excluded.7z"), [0; 9]).expect("write excluded entry");
     std::os::unix::fs::symlink(&second, series.join("Linked.cbz")).expect("symlink entry");
     let mut scan = scan(&[root.path().to_path_buf()]).expect("scan library");
     assert_eq!(scan.entries.len(), 2);

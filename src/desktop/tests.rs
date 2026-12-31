@@ -2601,7 +2601,7 @@ fn reader_toolbar_fits_and_puts_the_private_filename_below_controls() {
         assert!(file_row.right() < load.left() && load.right() <= width);
         assert!((file_row.center().y - load.center().y).abs() < 2.0);
         assert!(labels["Settings"].right() < labels["About"].left());
-        assert_eq!(title_height.get(), 28.0);
+        assert_eq!(title_height.get(), 28.0, "width {width} {labels:?}");
         assert!(labels[APP_NAME].bottom() <= title_height.get());
         let scaler = labels["Downsampler: Lanczos3"];
         let benchmark_library = labels[BENCHMARK_LIBRARY_LABEL];
@@ -2617,6 +2617,12 @@ fn reader_toolbar_fits_and_puts_the_private_filename_below_controls() {
         );
         assert!((scaler.center().y - labels["Fullscreen"].center().y).abs() < 2.0);
         assert!(benchmark_library.right() < benchmark_reader.left());
+        let conversion = labels["Conversion"];
+        assert!(conversion.right() <= width && conversion.bottom() <= file_row.top());
+        if width >= SINGLE_ROW_TITLE_WIDTH {
+            assert!(conversion.left() > benchmark_reader.right());
+            assert!((conversion.center().y - benchmark_reader.center().y).abs() < 2.0);
+        }
         assert!((benchmark_library.center().y - benchmark_reader.center().y).abs() < 2.0);
         if width >= 1100.0 {
             assert!(
@@ -2708,12 +2714,8 @@ fn reader_toolbar_fits_and_puts_the_private_filename_below_controls() {
         );
         for zoomed in [false, true] {
             maximized.set(zoomed);
-            let offset = if width < SINGLE_ROW_TITLE_WIDTH {
-                120.0
-            } else {
-                220.0
-            };
-            let blank = egui::pos2(width - offset, title.y);
+            // The title bar reserves a drag region next to the caption buttons.
+            let blank = egui::pos2(width - 90.0, title.y);
             let _ = render(&mut app, click(blank));
             assert!(!app.library_view);
             let double_click = render(&mut app, click(blank));

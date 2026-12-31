@@ -156,6 +156,7 @@ impl ReaderApp {
     }
 
     pub(super) fn set_library_view(&mut self, ctx: &egui::Context, show: bool) {
+        self.conversion.active = false;
         if show {
             self.cancel_page_job();
         } else {
@@ -175,11 +176,11 @@ impl ReaderApp {
     }
 
     pub(super) fn library_active(&self) -> bool {
-        self.library_view && !self.benchmark.is_open()
+        self.library_view && !self.benchmark.is_open() && !self.conversion.active
     }
 
     pub(super) fn library_browser_active(&self) -> bool {
-        self.library_active() || self.benchmark.is_browsing()
+        self.library_active() || self.benchmark.is_browsing() || self.conversion.active
     }
 
     pub(super) fn browse_benchmark(&mut self, ctx: &egui::Context) {
@@ -188,6 +189,7 @@ impl ReaderApp {
         }
         self.scroll_page_turn.pending = None;
         self.cancel_page_job();
+        self.conversion.active = false;
         self.benchmark.browse();
         ctx.request_repaint();
     }
@@ -202,6 +204,7 @@ impl ReaderApp {
     }
 
     pub(super) fn poll(&mut self, ctx: &egui::Context) {
+        self.conversion.poll();
         self.poll_scan(ctx);
         if let Some(result) = Job::poll(&mut self.open) {
             match result {
@@ -266,7 +269,13 @@ impl ReaderApp {
             return;
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::O)) {
-            self.pick_comic(ctx);
+            if self.conversion.active {
+                if !self.conversion.running() {
+                    self.pick(ctx, Pick::Conversion);
+                }
+            } else {
+                self.pick_comic(ctx);
+            }
             return;
         }
         if ctx.egui_wants_keyboard_input()

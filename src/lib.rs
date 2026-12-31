@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod comic;
+pub mod conversion;
 pub mod decoder;
 pub mod flatpak;
 pub mod library;
@@ -17,10 +18,12 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("Share the comic or folder with Flatpak as read-only before opening it.")]
     ReadOnlyMount,
-    #[error("This format is not supported. Open a CBZ/ZIP or an image folder.")]
+    #[error("This format is not supported. Open a CBZ, ZIP, CBR, RAR or image folder.")]
     Unsupported,
     #[error("The archive is damaged or uses an unsupported compression method.")]
     Archive,
+    #[error("Solid RAR archives require sequential extraction. Try Conversion to create a CBZ.")]
+    SolidRar,
     #[error("No supported image pages were found.")]
     Empty,
     #[error("This image is damaged or uses an unsupported format.")]

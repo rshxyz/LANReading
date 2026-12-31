@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.19
+
+- Open supported single-volume CBR and RAR comics directly from read-only folders. Library covers, preloading, reading positions and Benchmark Reader work with the original archive.
+- Use the optional Conversion tab to save a CBZ copy, including for supported solid archives. Grant write access to a separate output folder. LANReading checks every copied page and never replaces an existing file.
+- Update compatible Rust dependencies. The default Flatpak permissions stay the same.
+
 ## 1.0.17
 
 - Speed up resizing for large pages and covers while keeping the same downsampling filters.
