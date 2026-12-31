@@ -1669,22 +1669,19 @@ fn viewport_pages_and_full_comic_are_defaults() {
 }
 
 #[test]
-fn saved_reader_has_a_single_scaler_and_accepts_existing_profiles() {
-    for (flag, expected) in [(true, "source"), (false, "mitchell")] {
-        let settings: Settings = serde_json::from_value(serde_json::json!({
-            "reader": {"source_sizing": flag, "scaler": "mitchell", "manga": true},
-            "privacy": {"remember_library": true}
-        }))
-        .expect("read old settings");
-        let json = serde_json::to_value(&settings).expect("save settings");
-        assert_eq!(json["reader"]["scaler"], expected);
-        assert!(json["reader"].get("source_sizing").is_none());
-        assert_eq!(json["reader"]["manga"], true);
-        assert_eq!(json["privacy"]["remember_library"], true);
-        assert_eq!(
-            serde_json::from_value::<Settings>(json).expect("reload"),
-            settings
-        );
+fn reader_scaler_round_trips_as_a_single_name() {
+    for name in [
+        "source",
+        "lanczos3",
+        "triangle",
+        "hermite",
+        "mitchell",
+        "catmull_rom",
+    ] {
+        let json = serde_json::json!({"reader": {"scaler": name}});
+        let settings: Settings = serde_json::from_value(json).expect("load downsampler");
+        let saved = serde_json::to_value(settings).expect("save downsampler");
+        assert_eq!(saved["reader"]["scaler"], name);
     }
 }
 
@@ -1696,7 +1693,7 @@ fn settings_reject_unknown_fields_and_invalid_values() {
     for invalid in [
         r#"{"unexpected":true}"#,
         r#"{"reader":{"unexpected":true}}"#,
-        r#"{"reader":{"source_sizing":"native"}}"#,
+        r#"{"reader":{"scaler":true}}"#,
         r#"{"reader":{"hidden_bars":true}}"#,
         r#"{"reader":{"preload":"invalid"}}"#,
         r#"{"reader":{"scaler":"invalid"}}"#,
@@ -2317,7 +2314,7 @@ fn library_reader_and_settings_controls_work_without_an_open_comic() {
     );
     assert_eq!(app.fit, Fit::Page);
     let labels = render(&mut app, Vec::new());
-    assert!(!labels.contains_key("Load pages at source file resolution"));
+    assert!(labels.contains_key("Default downsampler"));
     let _ = render(&mut app, click(labels["Lanczos3"].center()));
     let menu = render(&mut app, Vec::new());
     let _ = render(&mut app, click(menu["Source"].center()));

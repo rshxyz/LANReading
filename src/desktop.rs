@@ -212,6 +212,12 @@ enum ReaderScaler {
     Filter(Scaler),
 }
 
+impl Default for ReaderScaler {
+    fn default() -> Self {
+        Self::Filter(Scaler::Lanczos3)
+    }
+}
+
 impl ReaderScaler {
     fn label(self) -> &'static str {
         match self {
@@ -470,7 +476,7 @@ impl TopBar {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ReaderLayout {
     manga: bool,
@@ -485,52 +491,13 @@ struct ReaderLayout {
     skip_unsupported_media: bool,
 }
 
-impl Default for ReaderLayout {
-    fn default() -> Self {
-        Self {
-            manga: false,
-            two_pages: false,
-            default_fit: Fit::default(),
-            fullscreen: false,
-            hidden_bars: HiddenBars::default(),
-            preload: Preload::default(),
-            default_scaler: ReaderScaler::Filter(Scaler::Lanczos3),
-            skip_unsupported_media: false,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
-    #[serde(deserialize_with = "read_reader_layout")]
     reader: ReaderLayout,
     library: LibrarySettings,
     privacy: PrivacySettings,
     benchmark: BenchmarkSettings,
-}
-
-// 1.0.19 wrote this flag into every profile. Read it once without
-// carrying it into the live preferences or any subsequent save.
-fn read_reader_layout<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> std::result::Result<ReaderLayout, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct SavedReader {
-        #[serde(default)]
-        source_sizing: bool,
-        #[serde(flatten)]
-        layout: ReaderLayout,
-    }
-    let SavedReader {
-        source_sizing,
-        mut layout,
-    } = SavedReader::deserialize(input)?;
-    if source_sizing {
-        layout.default_scaler = ReaderScaler::Source;
-    }
-    Ok(layout)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

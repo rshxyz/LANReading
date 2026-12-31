@@ -1,8 +1,12 @@
 # Changelog
 
+## 1.0.21
+
+- Reader now uses only `reader.scaler` for the default downsampler. Settings files with a removed key trigger the usual settings error and stay untouched.
+
 ## 1.0.20
 
-- Choose Source or a filter in Settings → Default downsampler. Source replaces the separate source-resolution checkbox and preserves existing preferences.
+- Choose Source or a filter in Settings → Default downsampler.
 - Change the downsampler in Reader for the current comic. Opening another comic restores your saved default. Benchmark Reader keeps its own choices.
 
 ## 1.0.19
