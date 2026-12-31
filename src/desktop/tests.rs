@@ -1643,7 +1643,7 @@ fn viewport_pages_and_full_comic_are_defaults() {
     let initial = start();
     assert_eq!(initial.cache_mode(), CacheMode::Viewport);
     assert_eq!(initial.preload, Preload::EntireComic);
-    assert_eq!(initial.scaler, Scaler::Lanczos3);
+    assert_eq!(initial.scaler, ReaderScaler::Filter(Scaler::Lanczos3));
     assert!(!path.exists());
 
     std::fs::write(
@@ -1653,19 +1653,39 @@ fn viewport_pages_and_full_comic_are_defaults() {
     .expect("save preferences");
     let mut app = start();
     assert_eq!(app.cache_mode(), CacheMode::Viewport);
-    assert_eq!(app.scaler, Scaler::Lanczos3);
+    assert_eq!(app.scaler, ReaderScaler::Filter(Scaler::Lanczos3));
     assert!(app.show_full_path);
     assert_eq!(app.library_layout, LibraryView::List);
     assert!(!app.thumbnail_view_enabled);
-    app.set_source_sizing(true)
+    app.set_default_scaler(ReaderScaler::Source)
         .expect("select original-size textures");
     let mut restarted = start();
     assert_eq!(restarted.cache_mode(), CacheMode::Native);
     assert!(restarted.show_full_path);
     restarted
-        .set_source_sizing(false)
+        .set_default_scaler(ReaderScaler::Filter(Scaler::Lanczos3))
         .expect("restore viewport sizing");
     assert_eq!(start().cache_mode(), CacheMode::Viewport);
+}
+
+#[test]
+fn saved_reader_has_a_single_scaler_and_accepts_existing_profiles() {
+    for (flag, expected) in [(true, "source"), (false, "mitchell")] {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "reader": {"source_sizing": flag, "scaler": "mitchell", "manga": true},
+            "privacy": {"remember_library": true}
+        }))
+        .expect("read old settings");
+        let json = serde_json::to_value(&settings).expect("save settings");
+        assert_eq!(json["reader"]["scaler"], expected);
+        assert!(json["reader"].get("source_sizing").is_none());
+        assert_eq!(json["reader"]["manga"], true);
+        assert_eq!(json["privacy"]["remember_library"], true);
+        assert_eq!(
+            serde_json::from_value::<Settings>(json).expect("reload"),
+            settings
+        );
+    }
 }
 
 #[test]
@@ -1683,6 +1703,8 @@ fn settings_reject_unknown_fields_and_invalid_values() {
         r#"{"library":{"columns":["invalid"]}}"#,
         r#"{"privacy":{"unexpected":true}}"#,
         r#"{"benchmark":{"middle":null}}"#,
+        r#"{"benchmark":{"middle":"source"}}"#,
+        r#"{"reader":{"scaler":null}}"#,
     ] {
         std::fs::write(&path, invalid).expect("write invalid preferences");
         let mut app = ReaderApp::with_storage(&ctx, None, None, Some(path.clone()));
@@ -1704,7 +1726,7 @@ fn viewport_targets_the_drawn_size_of_each_page_in_a_spread() {
         page: 1,
         double: true,
     };
-    app.scaler = Scaler::Hermite;
+    app.scaler = ReaderScaler::Filter(Scaler::Hermite);
     for (index, width) in [(1, 600), (2, 400)] {
         let image = make_texture(image::RgbaImage::new(width, 800), 800);
         app.textures.insert(
@@ -1856,7 +1878,7 @@ fn small_pages_center_at_native_size_and_tall_pages_start_at_the_top() {
         Rendered::Image(RenderedPage {
             texture,
             original: Vec2::splat(256.0),
-            requested_scaler: app.scaler,
+            requested_scaler: app.scaler.filter(),
             downsampler: None,
             elapsed: Duration::ZERO,
         }),
@@ -1941,8 +1963,8 @@ fn reader_aligns_single_pages_and_spreads_on_fractional_displays() {
                 Rendered::Image(RenderedPage {
                     texture,
                     original: Vec2::from(original),
-                    requested_scaler: app.scaler,
-                    downsampler: Some(app.scaler),
+                    requested_scaler: app.scaler.filter(),
+                    downsampler: Some(app.scaler.filter()),
                     elapsed: Duration::ZERO,
                 }),
             );
@@ -2295,9 +2317,20 @@ fn library_reader_and_settings_controls_work_without_an_open_comic() {
     );
     assert_eq!(app.fit, Fit::Page);
     let labels = render(&mut app, Vec::new());
-    let resolution = labels["Load pages at source file resolution"];
+    assert!(!labels.contains_key("Load pages at source file resolution"));
+    let _ = render(&mut app, click(labels["Lanczos3"].center()));
+    let menu = render(&mut app, Vec::new());
+    let _ = render(&mut app, click(menu["Source"].center()));
+    assert_eq!(
+        app.settings()
+            .expect("saved reader default")
+            .reader
+            .default_scaler,
+        ReaderScaler::Source
+    );
+    let labels = render(&mut app, Vec::new());
     for bar in TopBar::ALL {
-        assert!(labels[bar.label()].top() > resolution.top());
+        assert!(labels[bar.label()].top() > labels["Skip unsupported media"].top());
     }
     assert!(labels[HIDE_BENCHMARK_LABEL].top() > labels[TopBar::Filename.label()].bottom());
     let _ = render(&mut app, click(labels[TopBar::Reader.label()].center()));
@@ -2377,7 +2410,7 @@ fn reader_layout_merges_window_changes_and_applies_to_new_comics() {
     first.save_layout_changes(before);
     first.set_default_fit(Fit::Width).expect("save startup fit");
     first
-        .set_default_scaler(Scaler::Mitchell)
+        .set_default_scaler(ReaderScaler::Filter(Scaler::Mitchell))
         .expect("save default scaler");
     let before = second.reader_layout();
     second.position.double = true;
@@ -2386,7 +2419,7 @@ fn reader_layout_merges_window_changes_and_applies_to_new_comics() {
     second.fullscreen = true;
     second.update_hidden_bars(|bars| bars.reader = true);
     second.preload = Preload::Twenty;
-    second.scaler = Scaler::Hermite;
+    second.scaler = ReaderScaler::Filter(Scaler::Hermite);
     second.save_layout_changes(before);
 
     let mut restarted = new_app();
@@ -2400,14 +2433,13 @@ fn reader_layout_merges_window_changes_and_applies_to_new_comics() {
             ..HiddenBars::default()
         },
         preload: Preload::Twenty,
-        default_scaler: Scaler::Mitchell,
-        source_sizing: false,
+        default_scaler: ReaderScaler::Filter(Scaler::Mitchell),
         skip_unsupported_media: false,
     };
     assert_eq!(restarted.reader_layout(), expected);
     assert_eq!(restarted.fit, Fit::Width);
     assert_eq!(restarted.zoom, 1.0);
-    assert_eq!(restarted.scaler, Scaler::Mitchell);
+    assert_eq!(restarted.scaler, ReaderScaler::Filter(Scaler::Mitchell));
     restarted.fit = Fit::Actual;
     restarted.zoom = 1.2;
     let folder = directory.path().join("comic");
@@ -2429,7 +2461,7 @@ fn benchmark_choices_are_saved_without_writing_reading_data() {
     let start = || ReaderApp::with_storage(&ctx, None, Some(storage.clone()), Some(path.clone()));
     let mut app = start();
     let defaults = app.benchmark.settings;
-    assert_eq!(app.default_scaler, Scaler::Lanczos3);
+    assert_eq!(app.default_scaler, ReaderScaler::Filter(Scaler::Lanczos3));
     assert_eq!(defaults.middle, Scaler::Triangle);
     assert_eq!(defaults.right, Scaler::Lanczos3);
     assert!(!path.exists());
@@ -2462,14 +2494,7 @@ fn scaler_menu_lists_supported_choices_in_order() {
     );
 }
 
-#[test]
-fn changing_fit_in_the_toolbar_resets_zoom_without_saving() {
-    let directory = tempfile::tempdir().expect("temporary settings");
-    let path = directory.path().join("settings.json");
-    let ctx = egui::Context::default();
-    let mut app = ReaderApp::with_storage(&ctx, None, None, Some(path.clone()));
-    app.fit = Fit::Actual;
-
+fn choose_reader_option(ctx: &egui::Context, app: &mut ReaderApp, current: &str, label: &str) {
     let render = |app: &mut ReaderApp, events| {
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -2510,8 +2535,87 @@ fn changing_fit_in_the_toolbar_resets_zoom_without_saving() {
                 };
                 (text.galley.job.text == name).then(|| text.visual_bounding_rect().center())
             })
-            .expect("fit control is visible")
+            .expect("reader option is visible")
     };
+    let toolbar = render(app, Vec::new());
+    render(app, click(choose_position(&toolbar, current)));
+    let menu = render(app, Vec::new());
+    render(app, click(choose_position(&menu, label)));
+}
+
+#[test]
+fn reader_dropdown_choices_reset_on_the_next_comic() {
+    let directory = tempfile::tempdir().expect("temporary settings");
+    let path = directory.path().join("settings.json");
+    let ctx = egui::Context::default();
+    let mut app = ReaderApp::with_storage(&ctx, None, None, Some(path.clone()));
+    let book = |name| {
+        let folder = directory.path().join(name);
+        std::fs::create_dir(&folder).expect("image folder");
+        for page in ["1.png", "2.png"] {
+            std::fs::write(folder.join(page), []).expect("indexable page");
+        }
+        OpenSource::Selected(folder)
+    };
+    app.open(&ctx, book("first"));
+    finish_comic_open(&ctx, &mut app);
+    app.fit = Fit::Width;
+    app.zoom = 1.2;
+    app.set_page(1);
+    let select_source = |app: &mut ReaderApp| {
+        choose_reader_option(&ctx, app, "Downsampler: Lanczos3", "Source");
+        assert_eq!(app.cache_mode(), CacheMode::Native);
+        let plan = app.page_plan(&ctx, Vec2::new(604.0, 404.0), 2);
+        assert_eq!(plan.bounds, [plan.max_side; 2]);
+    };
+    choose_reader_option(&ctx, &mut app, "Downsampler: Lanczos3", "Mitchell");
+    assert_eq!(app.scaler, ReaderScaler::Filter(Scaler::Mitchell));
+    assert_eq!(
+        app.page_plan(&ctx, Vec2::new(604.0, 404.0), 2).scaler,
+        Scaler::Mitchell
+    );
+    app.reopen(&ctx);
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.scaler, ReaderScaler::Filter(Scaler::Mitchell));
+    app.open(&ctx, book("after-mitchell"));
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.scaler, ReaderScaler::Filter(Scaler::Lanczos3));
+    app.set_page(1);
+    select_source(&mut app);
+    assert_eq!((app.fit, app.zoom, app.position.page), (Fit::Width, 1.2, 1));
+    app.benchmark.compare();
+    assert_eq!(app.cache_mode(), CacheMode::Viewport);
+    app.set_library_view(&ctx, false);
+    assert_eq!(app.cache_mode(), CacheMode::Native);
+    choose_reader_option(&ctx, &mut app, "Downsampler: Source", "Lanczos3");
+    assert_eq!(app.cache_mode(), CacheMode::Viewport);
+    select_source(&mut app);
+    app.open(&ctx, book("second"));
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.cache_mode(), CacheMode::Viewport);
+    assert_eq!(app.scaler, ReaderScaler::Filter(Scaler::Lanczos3));
+    assert!(!path.exists());
+
+    app.set_default_scaler(ReaderScaler::Source)
+        .expect("save Source");
+    let saved = std::fs::read(&path).expect("read settings");
+    choose_reader_option(&ctx, &mut app, "Downsampler: Source", "Triangle");
+    assert_eq!(app.cache_mode(), CacheMode::Viewport);
+    app.open(&ctx, book("after-triangle"));
+    finish_comic_open(&ctx, &mut app);
+    assert_eq!(app.cache_mode(), CacheMode::Native);
+    app.benchmark.compare();
+    assert_eq!(app.cache_mode(), CacheMode::Viewport);
+    assert_eq!(std::fs::read(&path).expect("unchanged settings"), saved);
+}
+
+#[test]
+fn changing_fit_in_the_toolbar_resets_zoom_without_saving() {
+    let directory = tempfile::tempdir().expect("temporary settings");
+    let path = directory.path().join("settings.json");
+    let ctx = egui::Context::default();
+    let mut app = ReaderApp::with_storage(&ctx, None, None, Some(path.clone()));
+    app.fit = Fit::Actual;
 
     for (current, label, target) in [
         ("Actual size", "Fit page", Fit::Page),
@@ -2519,10 +2623,7 @@ fn changing_fit_in_the_toolbar_resets_zoom_without_saving() {
         ("Fit width", "Actual size", Fit::Actual),
     ] {
         app.zoom = 0.58;
-        let toolbar = render(&mut app, Vec::new());
-        render(&mut app, click(choose_position(&toolbar, current)));
-        let menu = render(&mut app, Vec::new());
-        render(&mut app, click(choose_position(&menu, label)));
+        choose_reader_option(&ctx, &mut app, current, label);
         assert_eq!(app.fit, target);
         assert_eq!(app.zoom, 1.0);
         assert!(!path.exists());
@@ -3197,7 +3298,7 @@ fn saved_activity_requires_settings_opt_in() {
     std::fs::create_dir(&books).expect("create library folder");
     let layout = ReaderLayout {
         manga: true,
-        source_sizing: true,
+        default_scaler: ReaderScaler::Source,
         ..ReaderLayout::default()
     };
     state::save(
@@ -3232,7 +3333,8 @@ fn saved_activity_requires_settings_opt_in() {
     })
     .expect("save other settings");
     let mut app = new_app();
-    assert!(app.source_sizing && app.show_full_path);
+    assert_eq!(app.default_scaler, ReaderScaler::Source);
+    assert!(app.show_full_path);
     assert_eq!(app.sort, Sort::ModifiedNewest);
     app.clear_saved()
         .expect("clear activity and privacy choices");

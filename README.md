@@ -55,7 +55,7 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 No folders are shared by default. Replace `$HOME/Comics` with your comics folder.
 
 ```sh
-flatpak install --user --bundle ./LANReading-1.0.19-x86_64.flatpak
+flatpak install --user --bundle ./LANReading-1.0.20-x86_64.flatpak
 flatpak override --user --filesystem="$HOME/Comics:ro" org.local.LANReading
 ```
 
@@ -84,7 +84,8 @@ Use a single-volume, unencrypted archive and a local output filesystem that supp
 
 ## Session behavior
 
-- **Reader** starts at 100% zoom with the defaults you chose in Settings. Toolbar changes to zoom, fit and downsampler last for this session. Reopening a comic in the same window resumes reading.
+- **Reader** starts at 100% zoom. Zoom and fit changes last for this session. Reopening a comic in the same window resumes reading.
+- **Downsampler** changes only the current comic. Opening another comic restores **Settings → Default downsampler**. For example, if you set Lanczos3 as your default and switch to Mitchell or Source in Reader, the next comic uses Lanczos3.
 - Small pages stay centered at their original size. Two-page spreads are centered together. Tall pages start at the top.
 - If the decoder stops, **Retry page** starts a fresh decoder. If a page read detects a change to the source, **Reopen comic** keeps your place and zoom.
 - **Library** and **Benchmark Library** share the current search and folder filter. Search starts blank after a restart.
@@ -124,14 +125,15 @@ LANReading saves changes made in Settings automatically.
 | Save library folders to disk | Off | Saves the paths of your library folders and lets you choose a startup folder. |
 | Save reading positions to disk | Off | Saves full comic paths and reading positions across launches, even if saving library folders is off. |
 | Show full file path in Reader | Off | Shows the path in the filename bar. Reader errors show the affected path even when this is off. |
-| Load pages at source file resolution | Off | Loads pages at their original dimensions, up to 8,192 pixels per side or the graphics limit, whichever is lower. |
 | Skip unsupported media | Off | Skips images and videos the reader recognizes but cannot display, such as GIF and MP4. Page numbers stay the same. When off, these pages show an orange warning. |
 | Hide navigation bar in Reader | Off | Hides the navigation bar in Reader. |
 | Hide Reader controls | Off | Hides the controls above the page. |
 | Hide filename bar | Off | Hides the filename and page details. |
 | Hide benchmark views | Off | Hides Benchmark Library and Benchmark Reader. |
 | Startup fit | Fit page | Choose Fit page, Fit width, or Actual size. |
-| Default downsampler | Lanczos3 | Choose Lanczos3, Triangle, Hermite, Mitchell, or Catmull–Rom. |
+| Default downsampler | Lanczos3 | Choose Source, Lanczos3, Triangle, Hermite, Mitchell, or Catmull–Rom for each new comic. |
+
+**Source** loads pages at their original resolution, up to 8,192 pixels per side or the graphics limit, whichever is lower. It keeps your fit and zoom. The filters size pages for the window. Actual size and pages at least three times as tall as they are wide always use source resolution within those limits.
 
 Changing **Skip unsupported media** in Reader restarts the current mixed-media comic at its first supported page the next time you open it. Changing it in Library or Benchmark keeps your place.
 
@@ -194,7 +196,6 @@ Dotted names describe nested keys in `settings.json`. Omitted keys use the defau
 | `privacy.remember_reading_position` | `false` | `true` saves comic paths and reading positions across launches, `false` keeps them for the session |
 | `privacy.thumbnail_view_enabled` | `false` | `true` enables the thumbnail view, `false` disables it |
 | `privacy.show_full_path` | `false` | `true` shows the full path in the filename bar, `false` shows the filename |
-| `reader.source_sizing` | `false` | `true` uses source dimensions within the texture limit. `false` sizes pages for the window except in Actual size mode or for pages at least three times as tall as they are wide. |
 | `reader.skip_unsupported_media` | `false` | `true` skips media the reader recognizes but cannot display, `false` shows placeholders |
 | `reader.hidden_bars.navigation` | `false` | `true` hides the navigation bar, `false` shows it |
 | `reader.hidden_bars.reader` | `false` | `true` hides the Reader controls, `false` shows them |
@@ -204,7 +205,7 @@ Dotted names describe nested keys in `settings.json`. Omitted keys use the defau
 | `reader.fullscreen` | `false` | `true` starts Reader fullscreen, `false` starts it windowed |
 | `reader.fit` | `"page"` | `"page"`, `"width"`, `"actual"` |
 | `reader.preload` | `"entire_comic"` | `"off"`, `"five"`, `"ten"`, `"twenty"`, `"entire_comic"` |
-| `reader.scaler` | `"lanczos3"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
+| `reader.scaler` | `"lanczos3"` | `"source"`, `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
 | `library.startup_folder` | `null` | `null` for All folders or an absolute path to a saved library folder or subfolder |
 | `library.view` | `"list"` | `"list"` or `"thumbnails"`. Thumbnails require **Enable thumbnail view**. |
 | `library.columns` | `["name", "library", "size", "last_modified"]` | Array of visible column IDs chosen from `"name"`, `"library"`, `"size"`, and `"last_modified"`. `[]` uses all four columns. |

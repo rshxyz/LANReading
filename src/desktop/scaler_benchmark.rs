@@ -1256,7 +1256,7 @@ mod tests {
         assert!(label_pos(&visible, "Downsampler: Lanczos3").is_none());
         app.fit = Fit::Page;
         assert_eq!(
-            request.scaled_target(request.bounds, app.scaler),
+            request.scaled_target(request.bounds, app.scaler.filter()),
             app.page_plan(&ctx, viewport.size, 1).target(0)
         );
         let (_, comparison) = app.benchmark.shown.as_ref().expect("rendered comparison");
@@ -1311,7 +1311,7 @@ mod tests {
         assert_eq!(hidden_request.bounds[0], request.bounds[0]);
         assert!(hidden_request.bounds[1] > request.bounds[1]);
         assert_eq!(
-            hidden_request.scaled_target(hidden_request.bounds, app.scaler),
+            hidden_request.scaled_target(hidden_request.bounds, app.scaler.filter()),
             app.page_plan(&ctx, hidden_viewport.size, 1).target(0),
         );
         app.benchmark.fit = Fit::Width;

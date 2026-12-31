@@ -77,7 +77,7 @@ impl ReaderApp {
         PagePlan {
             bounds,
             max_side,
-            scaler: self.scaler,
+            scaler: self.active_scaler().filter(),
             spread,
         }
     }

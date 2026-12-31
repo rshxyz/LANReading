@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.20
+
+- Choose Source or a filter in Settings → Default downsampler. Source replaces the separate source-resolution checkbox and preserves existing preferences.
+- Change the downsampler in Reader for the current comic. Opening another comic restores your saved default. Benchmark Reader keeps its own choices.
+
 ## 1.0.19
 
 - Open supported single-volume CBR and RAR comics directly from read-only folders. Library covers, preloading, reading positions and Benchmark Reader work with the original archive.

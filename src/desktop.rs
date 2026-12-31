@@ -203,6 +203,46 @@ const SCALER_MENU_ORDER: [Scaler; Scaler::ALL.len()] = [
     Scaler::CatmullRom,
 ];
 
+// Source changes the requested texture size. Only real filters go to the decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum ReaderScaler {
+    #[serde(rename = "source")]
+    Source,
+    #[serde(untagged)]
+    Filter(Scaler),
+}
+
+impl ReaderScaler {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Source",
+            Self::Filter(scaler) => scaler.label(),
+        }
+    }
+
+    fn filter(self) -> Scaler {
+        match self {
+            Self::Source => Scaler::Lanczos3, // Used if --viewport-cache forces resizing.
+            Self::Filter(scaler) => scaler,
+        }
+    }
+
+    fn mode(self) -> CacheMode {
+        match self {
+            Self::Source => CacheMode::Native,
+            Self::Filter(_) => CacheMode::Viewport,
+        }
+    }
+
+    fn menu(&mut self, ui: &mut egui::Ui, forced: Option<CacheMode>) {
+        for choice in std::iter::once(Self::Source).chain(SCALER_MENU_ORDER.map(Self::Filter)) {
+            ui.add_enabled_ui(forced.is_none_or(|mode| mode == choice.mode()), |ui| {
+                ui.selectable_value(self, choice, choice.label());
+            });
+        }
+    }
+}
+
 fn scaler_combo(ui: &mut egui::Ui, id: &str, prefix: &str, scaler: &mut Scaler) -> egui::Response {
     ComboBox::from_id_salt(id)
         .selected_text(format!("{prefix}{}", scaler.label()))
@@ -441,8 +481,7 @@ struct ReaderLayout {
     hidden_bars: HiddenBars,
     preload: Preload,
     #[serde(rename = "scaler")]
-    default_scaler: Scaler,
-    source_sizing: bool,
+    default_scaler: ReaderScaler,
     skip_unsupported_media: bool,
 }
 
@@ -455,8 +494,7 @@ impl Default for ReaderLayout {
             fullscreen: false,
             hidden_bars: HiddenBars::default(),
             preload: Preload::default(),
-            default_scaler: Scaler::Lanczos3,
-            source_sizing: false,
+            default_scaler: ReaderScaler::Filter(Scaler::Lanczos3),
             skip_unsupported_media: false,
         }
     }
@@ -465,10 +503,34 @@ impl Default for ReaderLayout {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
+    #[serde(deserialize_with = "read_reader_layout")]
     reader: ReaderLayout,
     library: LibrarySettings,
     privacy: PrivacySettings,
     benchmark: BenchmarkSettings,
+}
+
+// 1.0.19 wrote this flag into every profile. Read it once without
+// carrying it into the live preferences or any subsequent save.
+fn read_reader_layout<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<ReaderLayout, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SavedReader {
+        #[serde(default)]
+        source_sizing: bool,
+        #[serde(flatten)]
+        layout: ReaderLayout,
+    }
+    let SavedReader {
+        source_sizing,
+        mut layout,
+    } = SavedReader::deserialize(input)?;
+    if source_sizing {
+        layout.default_scaler = ReaderScaler::Source;
+    }
+    Ok(layout)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -974,7 +1036,6 @@ pub struct ReaderApp {
     retry_page: Option<usize>,
     textures: BTreeMap<usize, Rendered>,
     cache_override: Option<CacheMode>,
-    source_sizing: bool,
     skip_unsupported_media: bool,
     plan: PagePlan,
     plan_changed: Instant,
@@ -987,8 +1048,8 @@ pub struct ReaderApp {
     manga: bool,
     default_fit: Fit,
     fit: Fit,
-    default_scaler: Scaler,
-    scaler: Scaler,
+    default_scaler: ReaderScaler,
+    scaler: ReaderScaler,
     zoom: f32,
     fullscreen: bool,
     hidden_bars: HiddenBars,
@@ -1175,7 +1236,6 @@ impl ReaderApp {
             retry_page: None,
             textures: BTreeMap::new(),
             cache_override: None,
-            source_sizing: settings.reader.source_sizing,
             skip_unsupported_media: settings.reader.skip_unsupported_media,
             plan: PagePlan::default(),
             plan_changed: Instant::now(),
@@ -1549,7 +1609,6 @@ impl ReaderApp {
             hidden_bars: self.hidden_bars,
             preload: self.preload,
             default_scaler: self.default_scaler,
-            source_sizing: self.source_sizing,
             skip_unsupported_media: self.skip_unsupported_media,
         }
     }
@@ -1584,13 +1643,13 @@ impl ReaderApp {
         Ok(())
     }
 
-    fn set_default_scaler(&mut self, scaler: Scaler) -> Result<()> {
+    fn set_default_scaler(&mut self, scaler: ReaderScaler) -> Result<()> {
         self.edit_settings(|settings| {
             settings.reader.default_scaler = scaler;
             Ok(())
         })?;
         self.default_scaler = scaler;
-        self.scaler = scaler;
+        self.select_scaler(scaler);
         Ok(())
     }
 
@@ -1814,27 +1873,32 @@ impl ReaderApp {
         }
     }
 
-    fn cache_mode(&self) -> CacheMode {
-        self.cache_override.unwrap_or(if self.source_sizing {
-            CacheMode::Native
+    fn active_scaler(&self) -> ReaderScaler {
+        // Benchmark measures the Reader bar, but always compares at viewport size.
+        let selected = if self.benchmark.is_open() {
+            ReaderScaler::Filter(self.default_scaler.filter())
         } else {
-            CacheMode::Viewport
-        })
+            self.scaler
+        };
+        match self.cache_override {
+            Some(CacheMode::Native) => ReaderScaler::Source,
+            Some(CacheMode::Viewport) => ReaderScaler::Filter(selected.filter()),
+            None => selected,
+        }
     }
 
-    fn set_source_sizing(&mut self, enabled: bool) -> Result<()> {
-        self.edit_settings(|settings| {
-            settings.reader.source_sizing = enabled;
-            Ok(())
-        })?;
-        let previous = self.cache_mode();
-        self.source_sizing = enabled;
-        if self.cache_mode() != previous {
+    fn cache_mode(&self) -> CacheMode {
+        self.active_scaler().mode()
+    }
+
+    fn select_scaler(&mut self, scaler: ReaderScaler) {
+        let previous = std::mem::replace(&mut self.scaler, scaler);
+        if previous.mode() != scaler.mode() {
+            self.cancel_page_job();
             self.textures.clear();
             self.plan = PagePlan::default();
             self.preload_blocked = None;
         }
-        Ok(())
     }
 
     fn header(&mut self, ui: &mut egui::Ui) -> HeaderLayout {
@@ -2500,7 +2564,8 @@ impl ReaderApp {
         {
             // Wrap the two controls together when there is no room on this row.
             let font = egui::TextStyle::Button.resolve(ui.style());
-            let scaler_label = format!("Downsampler: {}", self.scaler.label());
+            let selected = self.active_scaler();
+            let scaler_label = format!("Downsampler: {}", selected.label());
             let [fullscreen_width, scaler_width] = ui.fonts_mut(|fonts| {
                 [fullscreen_label, &scaler_label].map(|label| {
                     fonts
@@ -2521,7 +2586,13 @@ impl ReaderApp {
                 if ui.button(fullscreen_label).clicked() {
                     self.fullscreen(ui.ctx());
                 }
-                scaler_combo(ui, "page-scaler", "Downsampler: ", &mut self.scaler);
+                let mut choice = selected;
+                ComboBox::from_id_salt("page-scaler")
+                    .selected_text(scaler_label)
+                    .show_ui(ui, |ui| choice.menu(ui, self.cache_override));
+                if choice != selected {
+                    self.select_scaler(choice);
+                }
             });
         }
         if let Some((_, number)) = self.saved_page_shortcut()
@@ -2802,18 +2873,6 @@ impl ReaderApp {
                     Err(error) => self.report(error),
                 }
             }
-            let mut original_size = self.source_sizing;
-            if ui
-                .add_enabled(
-                    self.cache_override.is_none(),
-                    egui::Checkbox::new(&mut original_size, "Load pages at source file resolution"),
-                )
-                .on_hover_text("Keep the image's original detail up to the graphics size limit. By default, comic and manga pages fit the window to use less memory.")
-                .changed()
-                && let Err(error) = self.set_source_sizing(original_size)
-            {
-                self.report(error);
-            }
             let mut skip_media = self.skip_unsupported_media;
             if ui
                 .checkbox(&mut skip_media, "Skip unsupported media")
@@ -2853,7 +2912,9 @@ impl ReaderApp {
             ui.horizontal(|ui| {
                 ui.label("Default downsampler");
                 let mut scaler = self.default_scaler;
-                scaler_combo(ui, "default-scaler", "", &mut scaler);
+                ComboBox::from_id_salt("default-scaler")
+                    .selected_text(scaler.label())
+                    .show_ui(ui, |ui| scaler.menu(ui, None));
                 if scaler != self.default_scaler
                     && let Err(error) = self.set_default_scaler(scaler)
                 {

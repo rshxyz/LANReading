@@ -17,6 +17,9 @@
   <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="1.0.20" date="2026-12-31">
+      <description><p>Choose Source or a filter as the default downsampler. Changes made in Reader apply only to the current comic.</p></description>
+    </release>
     <release version="1.0.19" date="2026-12-31">
       <description><p>Read non-solid CBR and RAR comics directly from read-only folders. Use Conversion when you want a permanent CBZ.</p></description>
     </release>

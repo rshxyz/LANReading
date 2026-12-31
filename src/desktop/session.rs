@@ -15,6 +15,9 @@ impl ReaderApp {
     }
 
     fn load_comic(&mut self, ctx: &egui::Context, source: OpenSource, page: Option<usize>) {
+        if self.open_source.as_ref().map(OpenSource::path) != Some(source.path()) {
+            self.scaler = self.default_scaler;
+        }
         self.stop_cover_batch();
         self.cancel_page_job();
         self.generation = self.generation.wrapping_add(1);
