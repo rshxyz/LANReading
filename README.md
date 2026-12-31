@@ -55,7 +55,7 @@ The sample covers are from *Frank Reade Library*, published by Frank Tousey from
 No folders are shared by default. Replace `$HOME/Comics` with your comics folder.
 
 ```sh
-flatpak install --user --bundle ./LANReading-1.0.21-x86_64.flatpak
+flatpak install --user --bundle ./LANReading-1.0.22-x86_64.flatpak
 flatpak override --user --filesystem="$HOME/Comics:ro" org.local.LANReading
 ```
 
@@ -130,6 +130,7 @@ LANReading saves changes made in Settings automatically.
 | Hide Reader controls | Off | Hides the controls above the page. |
 | Hide filename bar | Off | Hides the filename and page details. |
 | Hide benchmark views | Off | Hides Benchmark Library and Benchmark Reader. |
+| Hide conversion view | Off | Hides the Conversion tab. An active conversion keeps running. Show the tab again to check progress or cancel. |
 | Startup fit | Fit page | Choose Fit page, Fit width, or Actual size. |
 | Default downsampler | Lanczos3 | Choose Source, Lanczos3, Triangle, Hermite, Mitchell, or Catmull–Rom for each new comic. |
 
@@ -174,11 +175,11 @@ Pages, thumbnails and benchmark comparisons stay in memory. Opening a comic manu
 | Action | What happens |
 | --- | --- |
 | Turn off a save option in Settings | Deletes the corresponding library or progress file. |
-| Clear saved data | Deletes `library.json` and `progress.json`. Turns off both save options, thumbnail view and full paths in the filename bar. Restores All folders and List view. Keeps other preferences. |
+| Clear saved data | Resets all preferences, including toolbar choices, to their defaults. Deletes `library.json` and `progress.json`. Both save options turn off. |
 | Folders → Forget… → Forget folder | Removes the folder from the library and keeps reading positions. |
 | Folders → Forget… → Forget and erase positions | Removes the folder and erases its reading positions from memory and disk. Comics covered by another library folder keep their positions. |
 
-These actions leave your comics and Flatpak permissions unchanged. **Clear saved data** clears reading positions in this window but keeps the current folders available until you close it. Reopen other windows to discard positions they still hold in memory.
+These actions leave your comics and Flatpak permissions unchanged. **Clear saved data** keeps your current folders and open comic available in this window. It clears saved positions and random jump history. Reopen other windows to discard positions they still hold in memory.
 
 ### How saves work across windows
 
@@ -188,7 +189,7 @@ LANReading finishes writing a temporary file before replacing the old one. The e
 
 ### Settings file reference
 
-Dotted names describe nested keys in `settings.json`. Omitted keys use the defaults below. If the file contains an unknown key or an invalid value, LANReading reports an error, starts with defaults, and leaves the file intact.
+Dotted names describe nested keys in `settings.json`. Omitted keys use the defaults below. If LANReading cannot read the file, it starts with defaults and leaves the file intact. To start over, choose **Settings → Clear saved data** and confirm. This replaces the unreadable file with default settings and clears the saved folder list and reading positions.
 
 | Key | Default | Accepted values |
 | --- | --- | --- |
@@ -213,6 +214,7 @@ Dotted names describe nested keys in `settings.json`. Omitted keys use the defau
 | `benchmark.disabled` | `false` | `true` hides both benchmark tabs, `false` shows them |
 | `benchmark.middle` | `"triangle"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
 | `benchmark.right` | `"lanczos3"` | `"lanczos3"`, `"triangle"`, `"hermite"`, `"mitchell"`, `"catmull_rom"` |
+| `conversion.disabled` | `false` | `true` hides the Conversion tab, `false` shows it |
 
 If deletion fails, LANReading keeps saving disabled for that file and retries on the next launch. It lists the affected files in `privacy.pending_cleanup` as `"library"`, `"progress"` or both. It omits the key when no cleanup is pending.
 

@@ -52,7 +52,9 @@ pub enum Error {
     PreloadCancelled,
     #[error("This comic changed while it was open.")]
     SourceChanged,
-    #[error("Saved app data could not be read. It has been left untouched.")]
+    #[error(
+        "Could not access saved data. To reset all preferences and saved data, choose Clear saved data in Settings."
+    )]
     State,
     #[error("Saved settings changed in another window.")]
     PreferencesChanged,

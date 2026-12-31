@@ -260,33 +260,62 @@ impl ReaderApp {
         retry_saved_cleanup(&locked, &mut settings, self.directory.as_deref())
     }
 
-    pub(super) fn clear_saved(&mut self) -> Result<()> {
+    pub(super) fn clear_saved(&mut self, ctx: &egui::Context) -> Result<()> {
         let locked = self.lock_settings()?;
-        let mut settings: Settings = locked.load()?.unwrap_or_default();
-        settings.privacy = PrivacySettings {
-            pending_cleanup: BTreeSet::from([SavedData::Library, SavedData::Progress]),
-            ..PrivacySettings::default()
-        };
-        settings.library.startup_folder = None;
-        settings.library.view = LibraryView::List;
+        // An explicit reset must work even when the old settings cannot be parsed.
+        // Commit the opt-out and retry markers before removing either data file.
+        let mut settings = Settings::default();
+        settings.privacy.pending_cleanup =
+            BTreeSet::from([SavedData::Library, SavedData::Progress]);
         locked.save(&settings)?;
+        let cleanup = retry_saved_cleanup(&locked, &mut settings, self.directory.as_deref());
+        drop(locked);
+
         self.remember = false;
         self.index_ok = true;
         self.index = LibraryIndex::default();
-        self.startup_folder = None;
         self.progress = None;
         self.session_positions.clear();
         self.random_history.clear();
+        self.reopen_page = None;
         self.pending_progress.clear();
         self.progress_due = None;
         self.progress_ok = true;
-        self.show_full_path = false;
-        self.thumbnail_view_enabled = false;
-        self.library_layout = LibraryView::List;
+        self.show_full_path = settings.privacy.show_full_path;
+        self.thumbnail_view_enabled = settings.privacy.thumbnail_view_enabled;
         self.invalidate_covers();
-        retry_saved_cleanup(&locked, &mut settings, self.directory.as_deref())?;
-        self.notice = Some("Saved library data and reading positions cleared.".to_owned());
-        Ok(())
+
+        self.folder = None;
+        self.startup_folder = settings.library.startup_folder;
+        self.library_layout = settings.library.view;
+        self.library_columns = settings.library.columns;
+        self.sort = settings.library.sort;
+        library::sort(&mut self.entries, self.sort);
+        self.benchmark.settings = settings.benchmark;
+        self.conversion.settings = settings.conversion;
+        self.reset_reader(ctx, settings.reader);
+
+        cleanup
+    }
+
+    fn reset_reader(&mut self, ctx: &egui::Context, reader: ReaderLayout) {
+        self.manga = reader.manga;
+        self.position.double = reader.two_pages;
+        self.hidden_bars = reader.hidden_bars;
+        self.preload = reader.preload;
+        self.default_fit = reader.default_fit;
+        self.fit = self.default_fit;
+        self.zoom = DEFAULT_ZOOM;
+        self.default_scaler = reader.default_scaler;
+        self.select_scaler(self.default_scaler);
+        self.skip_unsupported_media = reader.skip_unsupported_media;
+        self.restart_on_open = self
+            .comic
+            .as_ref()
+            .is_some_and(|comic| comic.changes_page_list(self.skip_unsupported_media));
+        if self.fullscreen != reader.fullscreen {
+            self.fullscreen(ctx);
+        }
     }
 
     pub(super) fn reload_saved_progress(&mut self) {

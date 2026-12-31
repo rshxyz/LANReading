@@ -17,6 +17,9 @@
   <launchable type="desktop-id">org.local.LANReading.desktop</launchable>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="1.0.22" date="2026-12-31">
+      <description><p>Clear saved data now resets all preferences even when the settings file is unreadable. You can also hide the Conversion tab in Settings.</p></description>
+    </release>
     <release version="1.0.21" date="2026-12-31">
       <description><p>Reader now uses a single setting for the default downsampler, including Source.</p></description>
     </release>

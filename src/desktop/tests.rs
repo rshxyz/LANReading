@@ -1689,8 +1689,10 @@ fn reader_scaler_round_trips_as_a_single_name() {
 fn settings_reject_unknown_fields_and_invalid_values() {
     let directory = tempfile::tempdir().expect("temporary preferences");
     let path = directory.path().join("settings.json");
+    let data = directory.path().join("data");
     let ctx = egui::Context::default();
     for invalid in [
+        r#"{"reader":"#,
         r#"{"unexpected":true}"#,
         r#"{"reader":{"unexpected":true}}"#,
         r#"{"reader":{"scaler":true}}"#,
@@ -1701,17 +1703,27 @@ fn settings_reject_unknown_fields_and_invalid_values() {
         r#"{"privacy":{"unexpected":true}}"#,
         r#"{"benchmark":{"middle":null}}"#,
         r#"{"benchmark":{"middle":"source"}}"#,
+        r#"{"conversion":{"disabled":1}}"#,
+        r#"{"conversion":{"unexpected":true}}"#,
         r#"{"reader":{"scaler":null}}"#,
     ] {
         std::fs::write(&path, invalid).expect("write invalid preferences");
-        let mut app = ReaderApp::with_storage(&ctx, None, None, Some(path.clone()));
-        assert_eq!(app.notice, Some(Error::State.to_string()), "{invalid}");
+        let start = || ReaderApp::with_storage(&ctx, None, Some(data.clone()), Some(path.clone()));
+        let mut app = start();
+        let message = app.notice.as_deref().expect("settings warning");
+        assert!(message.contains("settings.json") && message.contains("Clear saved data"));
         assert_eq!(app.cache_mode(), CacheMode::Viewport);
         assert!(matches!(app.set_default_fit(Fit::Width), Err(Error::State)));
         assert_eq!(
             std::fs::read_to_string(&path).expect("read settings"),
             invalid
         );
+        app.clear_saved(&ctx).expect("explicit reset");
+        assert_eq!(app.settings().expect("read defaults"), Settings::default());
+        assert!(start().notice.is_none());
+        app.set_default_fit(Fit::Width)
+            .expect("settings writable again");
+        assert_eq!(start().default_fit, Fit::Width);
     }
 }
 
@@ -2252,7 +2264,7 @@ fn library_reader_and_settings_controls_work_without_an_open_comic() {
     app.select_path(&ctx, Pick::Library, books.clone());
     assert!(!app.folders_dialog_open);
     assert!(app.library_view);
-    assert_eq!(app.roots, [books]);
+    assert_eq!(app.roots.as_slice(), std::slice::from_ref(&books));
     finish_library_scan(&ctx, &mut app);
     assert_eq!(app.entries.len(), 1);
     assert_eq!(app.entries[0].path, app.roots[0].join("Issue.cbz"));
@@ -2330,6 +2342,7 @@ fn library_reader_and_settings_controls_work_without_an_open_comic() {
         assert!(labels[bar.label()].top() > labels["Skip unsupported media"].top());
     }
     assert!(labels[HIDE_BENCHMARK_LABEL].top() > labels[TopBar::Filename.label()].bottom());
+    assert!(labels[HIDE_CONVERSION_LABEL].top() > labels[HIDE_BENCHMARK_LABEL].bottom());
     let _ = render(&mut app, click(labels[TopBar::Reader.label()].center()));
     assert!(app.hidden_bars.reader);
     assert!(
@@ -2384,6 +2397,22 @@ fn library_reader_and_settings_controls_work_without_an_open_comic() {
     );
     assert_eq!(app.hidden_bars, HiddenBars::default());
     assert!(labels.contains_key("Settings") && labels.contains_key("Next"));
+
+    let _ = render(&mut app, click(labels["Settings"].center()));
+    let dialog = render(&mut app, Vec::new());
+    let _ = render(&mut app, click(dialog["Clear saved data…"].center()));
+    let dialog = render(&mut app, Vec::new());
+    let confirm = dialog["Clear saved data"];
+    assert!(
+        confirm.bottom() <= 420.0,
+        "reset button is offscreen: {confirm:?}"
+    );
+    let _ = render(&mut app, click(confirm.center()));
+    assert_eq!(app.settings().expect("reset settings"), Settings::default());
+    assert!(!app.remember && app.progress.is_none());
+    assert!(!index_path.exists() && !storage.join("progress.json").exists());
+    assert_eq!(app.roots.as_slice(), std::slice::from_ref(&books));
+    assert!(title.exists());
 }
 
 #[test]
@@ -3192,7 +3221,7 @@ fn windows_merge_progress_and_discard_writes_after_opt_out() {
 
     first.set_page(2);
     second
-        .clear_saved()
+        .clear_saved(&ctx)
         .expect("clear saved data in second window");
     first.flush_progress().expect("discard stale write");
     assert!(!path.exists());
@@ -3333,15 +3362,18 @@ fn saved_activity_requires_settings_opt_in() {
     assert_eq!(app.default_scaler, ReaderScaler::Source);
     assert!(app.show_full_path);
     assert_eq!(app.sort, Sort::ModifiedNewest);
-    app.clear_saved()
-        .expect("clear activity and privacy choices");
-    let saved = app.settings().expect("read cleared settings");
-    assert_eq!(saved.privacy, PrivacySettings::default());
-    assert_eq!(saved.library.startup_folder, None);
-    assert_eq!(saved.library.sort, Sort::ModifiedNewest);
-    assert_eq!(saved.reader, layout);
-    assert_eq!(app.cache_mode(), CacheMode::Native);
-    assert_eq!(new_app().cache_mode(), CacheMode::Native);
+    app.clear_saved(&ctx)
+        .expect("clear activity and preferences");
+    assert_eq!(
+        app.settings().expect("read reset settings"),
+        Settings::default()
+    );
+    assert_eq!(app.reader_layout(), ReaderLayout::default());
+    assert_eq!(app.sort, Sort::default());
+    assert_eq!(app.cache_mode(), CacheMode::Viewport);
+    assert_eq!(new_app().cache_mode(), CacheMode::Viewport);
+    assert!(!storage.join("library.json").exists());
+    assert!(!storage.join("progress.json").exists());
 }
 
 #[test]
@@ -3429,7 +3461,7 @@ fn failed_clear_leaves_disk_saving_off_and_retries_on_launch() {
     let old_progress = std::fs::read(&progress).expect("read saved progress");
     std::fs::remove_file(&progress).expect("replace progress file temporarily");
     std::fs::create_dir(&progress).expect("prevent file deletion");
-    assert!(matches!(app.clear_saved(), Err(Error::CleanupPending)));
+    assert!(matches!(app.clear_saved(&ctx), Err(Error::CleanupPending)));
     assert!(!app.remember && app.progress.is_none());
     assert!(!storage.join("library.json").exists());
     assert_eq!(

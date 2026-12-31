@@ -1,10 +1,11 @@
-use super::{Job, Pick, ReaderApp};
+use super::{ConversionSettings, Job, Pick, ReaderApp};
 use eframe::egui::{self, Button, ComboBox, ScrollArea};
 use lanreading::conversion::{self, ConversionError, Progress};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Default)]
 pub(super) struct Conversion {
+    pub(super) settings: ConversionSettings,
     pub active: bool,
     source: Option<PathBuf>,
     folders: Vec<PathBuf>,
@@ -15,6 +16,13 @@ pub(super) struct Conversion {
 }
 
 impl Conversion {
+    pub(super) fn new(settings: ConversionSettings) -> Self {
+        Self {
+            settings,
+            ..Self::default()
+        }
+    }
+
     pub fn select(&mut self, path: PathBuf) {
         if self.job.is_some() {
             return;
@@ -149,7 +157,26 @@ impl Conversion {
 }
 
 impl ReaderApp {
+    pub(super) fn set_conversion_disabled(
+        &mut self,
+        ctx: &egui::Context,
+        disabled: bool,
+    ) -> lanreading::Result<()> {
+        self.edit_settings(|settings| {
+            settings.conversion.disabled = disabled;
+            Ok(())
+        })?;
+        self.conversion.settings.disabled = disabled;
+        if disabled && self.conversion.active {
+            self.set_library_view(ctx, true);
+        }
+        Ok(())
+    }
+
     pub(super) fn open_conversion(&mut self, ctx: &egui::Context) {
+        if self.conversion.settings.disabled {
+            return;
+        }
         self.set_library_view(ctx, true);
         self.cancel_large_cover();
         self.conversion.active = true;
@@ -184,8 +211,17 @@ mod tests {
 
     #[test]
     fn conversion_is_independent_of_benchmark_and_keeps_selection_in_session() {
+        let profile = tempfile::tempdir().expect("temporary profile");
         let ctx = egui::Context::default();
-        let mut app = ReaderApp::with_storage(&ctx, None, None, None);
+        let start = || {
+            ReaderApp::with_storage(
+                &ctx,
+                None,
+                Some(profile.path().join("data")),
+                Some(profile.path().join("settings.json")),
+            )
+        };
+        let mut app = start();
         app.benchmark.settings.disabled = true;
         let render = |app: &mut ReaderApp, events| {
             let mut result = ctx.run_ui(
@@ -200,6 +236,7 @@ mod tests {
                 |ui| {
                     let header = app.header(ui);
                     app.show_content(ui, header.benchmark_viewport);
+                    app.settings_dialog(ui.ctx());
                 },
             );
             result.textures_delta.clear();
@@ -249,7 +286,31 @@ mod tests {
         assert!(!app.conversion.active);
         app.open_conversion(&ctx);
         assert!(!app.benchmark.is_open());
-        app.set_library_view(&ctx, true);
+        let (send, receive) = std::sync::mpsc::channel();
+        app.conversion.job = Some(Job(receive));
+        let view = render(&mut app, vec![]);
+        let _ = render(&mut app, click(label(&view, "Settings").expect("settings")));
+        let dialog = render(&mut app, vec![]);
+        let hide = label(&dialog, "Hide conversion view").expect("visibility checkbox");
+        let _ = render(&mut app, click(hide));
         assert!(app.library_active());
+        assert!(app.conversion.running());
+        assert_eq!(app.conversion.source.as_ref(), Some(&path));
+        let home = render(&mut app, vec![]);
+        assert!(label(&home, "Conversion").is_none());
+        assert!(label(&home, "Benchmark Reader").is_some());
+        send.send(Ok(3)).expect("conversion still running");
+        app.conversion.poll();
+        assert_eq!(app.conversion.result, Some(Ok(3)));
+
+        let mut reopened = start();
+        assert!(reopened.conversion.settings.disabled);
+        reopened.open_conversion(&ctx);
+        assert!(reopened.library_active());
+        reopened
+            .set_conversion_disabled(&ctx, false)
+            .expect("unhide");
+        assert!(!start().conversion.settings.disabled);
+        assert!(label(&render(&mut reopened, vec![]), "Conversion").is_some());
     }
 }

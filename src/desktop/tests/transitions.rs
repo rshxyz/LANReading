@@ -107,7 +107,7 @@ fn random_history_is_bounded_and_respects_open_forget_and_clear() {
     assert!(app.random_history.is_empty());
     app.open_random_comic(&ctx);
     finish_comic_open(&ctx, &mut app);
-    app.clear_saved().expect("clear saved data");
+    app.clear_saved(&ctx).expect("clear saved data");
     assert!(app.random_history.is_empty());
     app.open_random_comic(&ctx);
     finish_comic_open(&ctx, &mut app);
@@ -335,6 +335,108 @@ fn navigation_between_nonempty_pages() {
 }
 
 #[test]
+fn clear_saved_restores_live_defaults_and_keeps_the_current_comic_open() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let root = dir.path();
+    let ctx = egui::Context::default();
+    let mut app = window(root, &ctx);
+    app.edit_settings(|settings| {
+        settings.reader = ReaderLayout {
+            manga: true,
+            two_pages: true,
+            default_fit: Fit::Width,
+            fullscreen: true,
+            hidden_bars: HiddenBars::ALL,
+            preload: Preload::Off,
+            default_scaler: ReaderScaler::Source,
+            skip_unsupported_media: true,
+        };
+        settings.library.columns = BTreeSet::from([LibraryColumn::Name]);
+        settings.library.sort = Sort::NameDescending;
+        settings.library.view = LibraryView::Thumbnails;
+        settings.privacy.thumbnail_view_enabled = true;
+        settings.privacy.show_full_path = true;
+        settings.benchmark.disabled = true;
+        settings.benchmark.middle = Scaler::Mitchell;
+        settings.benchmark.right = Scaler::Hermite;
+        settings.conversion.disabled = true;
+        Ok(())
+    })
+    .expect("set preferences");
+    app = window(root, &ctx);
+    let shelf = root.join("shelf");
+    let path = shelf.join("first");
+    let comic = book(&path);
+    book(&shelf.join("second"));
+    app.select_path(&ctx, Pick::Library, shelf.clone());
+    finish_library_scan(&ctx, &mut app);
+    app.toggle_remember(true);
+    app.set_startup_folder(Some(shelf.clone()))
+        .expect("select folder");
+    app.set_library_view(&ctx, false);
+    app.show_comic(comic);
+    app.set_page(1);
+    app.zoom = 1.5;
+    app.toggle_progress(true).expect("save position");
+    assert_ne!(app.entries[0].path, path);
+    app.clear_saved(&ctx).expect("reset everything");
+    assert_eq!(
+        app.settings().expect("read reset settings"),
+        Settings::default()
+    );
+    assert_eq!(app.reader_layout(), ReaderLayout::default());
+    assert_eq!(app.fit, Fit::Page);
+    assert_eq!(app.zoom, DEFAULT_ZOOM);
+    assert_eq!(app.scaler, ReaderScaler::default());
+    assert_eq!(app.benchmark.settings, BenchmarkSettings::default());
+    assert!(!app.conversion.settings.disabled);
+    assert!(!app.thumbnail_view_enabled && !app.show_full_path);
+    assert_eq!(app.library_columns, default_columns());
+    assert_eq!(app.library_layout, LibraryView::List);
+    assert_eq!(app.sort, Sort::default());
+    assert!(app.folder.is_none() && app.startup_folder.is_none());
+    assert_eq!(app.roots, [shelf]);
+    assert_eq!(app.entries[0].path, path);
+    assert_eq!(app.comic.as_ref().expect("comic stays open").path, path);
+    assert_eq!(app.position.page, 1);
+    assert_eq!(app.last_page(&path), None);
+    let restarted = window(root, &ctx);
+    assert!(restarted.roots.is_empty() && restarted.progress.is_none());
+    assert_eq!(restarted.reader_layout(), app.reader_layout());
+}
+
+#[test]
+fn reset_only_removes_saved_data_after_defaults_can_be_committed() {
+    let dir = tempfile::tempdir().expect("temporary profile");
+    let root = dir.path();
+    let ctx = egui::Context::default();
+    let mut app = window(root, &ctx);
+    app.toggle_remember(true);
+    app.toggle_progress(true).expect("save progress");
+    let config = root.join("config/settings.json");
+    let library = root.join("data/library.json");
+    let progress = root.join("data/progress.json");
+    fs::remove_file(&config).expect("remove settings");
+    fs::create_dir(&config).expect("block replacement");
+    assert!(app.clear_saved(&ctx).is_err());
+    assert!(app.remember && app.progress.is_some());
+    assert!(library.is_file() && progress.is_file());
+
+    fs::remove_dir(&config).expect("unblock replacement");
+    fs::write(&config, b"{").expect("unreadable settings");
+    let mut reopened = window(root, &ctx);
+    assert!(reopened.notice.is_some());
+    assert!(library.is_file() && progress.is_file());
+    reopened.clear_saved(&ctx).expect("recover without parsing");
+    assert!(!library.exists() && !progress.exists());
+    assert_eq!(
+        reopened.settings().expect("repaired file"),
+        Settings::default()
+    );
+    assert!(window(root, &ctx).notice.is_none());
+}
+
+#[test]
 fn completed_progress_write_cannot_restore_data_after_clear() {
     let dir = tempfile::tempdir().expect("temporary profile");
     let root = dir.path();
@@ -357,7 +459,7 @@ fn completed_progress_write_cannot_restore_data_after_clear() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(app.progress_write.is_some());
-    app.clear_saved().expect("clear data");
+    app.clear_saved(&ctx).expect("clear data");
     app.flush_progress().expect("handle late reply");
     assert!(!path.exists());
     assert!(app.progress.is_none());

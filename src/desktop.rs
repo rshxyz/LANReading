@@ -498,6 +498,13 @@ struct Settings {
     library: LibrarySettings,
     privacy: PrivacySettings,
     benchmark: BenchmarkSettings,
+    conversion: ConversionSettings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ConversionSettings {
+    disabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1031,6 +1038,7 @@ const FOLDER_COMBO_WIDTH: f32 = 200.0;
 const SAVE_LIBRARY_LABEL: &str = "Save library folders to disk";
 const STARTUP_FOLDER_LABEL: &str = "Startup folder";
 const HIDE_BENCHMARK_LABEL: &str = "Hide benchmark views";
+const HIDE_CONVERSION_LABEL: &str = "Hide conversion view";
 const BENCHMARK_LIBRARY_LABEL: &str = "Benchmark Library";
 const BENCHMARK_READER_LABEL: &str = "Benchmark Reader";
 
@@ -1094,7 +1102,9 @@ impl ReaderApp {
             Ok(None) => Ok(Settings::default()),
             Err(_) => Err(Error::State),
         };
-        let mut notice = settings.as_ref().err().map(ToString::to_string);
+        let mut notice = settings.as_ref().err().map(|_| {
+            "Could not read settings.json. Using defaults. The file is unchanged. To start over, choose Clear saved data in Settings.".to_owned()
+        });
         let mut settings = settings.unwrap_or_default();
         if let Ok(Some(locked)) = &locked
             && let Err(error) = retry_saved_cleanup(locked, &mut settings, directory.as_deref())
@@ -1182,7 +1192,7 @@ impl ReaderApp {
             settings_open: false,
             about: false,
             benchmark: ScalerBenchmark::new(settings.benchmark),
-            conversion: conversion::Conversion::default(),
+            conversion: conversion::Conversion::new(settings.conversion),
             show_full_path: settings.privacy.show_full_path,
             confirm_clear: false,
             notice,
@@ -2204,12 +2214,13 @@ impl ReaderApp {
         if !self.benchmark.settings.disabled {
             self.benchmark_buttons(ui);
         }
-        if ui
-            .add_enabled(
-                !self.picking_path(),
-                Button::new("Conversion").selected(self.conversion.active),
-            )
-            .clicked()
+        if !self.conversion.settings.disabled
+            && ui
+                .add_enabled(
+                    !self.picking_path(),
+                    Button::new("Conversion").selected(self.conversion.active),
+                )
+                .clicked()
         {
             self.open_conversion(ui.ctx());
         }
@@ -2800,14 +2811,36 @@ impl ReaderApp {
         }
     }
 
+    fn confirm_clear_dialog(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Clear saved data?");
+        ui.label("This resets all preferences and erases the saved folder list and reading positions. Your comics and Flatpak permissions stay unchanged.");
+        ui.horizontal(|ui| {
+            if ui.button("Cancel").clicked() {
+                self.confirm_clear = false;
+            }
+            if ui.button("Clear saved data").clicked() {
+                self.settings_open = false;
+                self.confirm_clear = false;
+                self.notice = Some(match self.clear_saved(ui.ctx()) {
+                    Ok(()) => "All preferences reset. Saved folder list and reading positions cleared.".to_owned(),
+                    Err(Error::CleanupPending) => Error::CleanupPending.to_string(),
+                    Err(_) => "Could not reset settings. The saved folder list and reading positions are unchanged.".to_owned(),
+                });
+            }
+        });
+    }
+
     fn settings_dialog(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
         }
         let modal = egui::Modal::new(egui::Id::unique("reader-settings")).show(ctx, |ui| {
             ui.set_width(365.0);
+            if self.confirm_clear && !self.benchmark.is_open() {
+                return self.confirm_clear_dialog(ui);
+            }
             ui.heading("Settings");
-            ui.weak("Preferences are saved to disk when changed. Library folders and reading positions stay in memory for this session by default.");
+            ui.weak("Preferences are saved automatically. Folders and reading positions stay in memory unless you enable saving.");
             ui.add_space(6.0);
             let mut thumbnails = self.thumbnail_view_enabled;
             if ui.checkbox(&mut thumbnails, "Enable thumbnail view")
@@ -2865,7 +2898,17 @@ impl ReaderApp {
             {
                 self.report(error);
             }
-            ui.weak("Page images and thumbnails stay in memory.");
+            let mut hide_conversion = self.conversion.settings.disabled;
+            if ui.checkbox(&mut hide_conversion, HIDE_CONVERSION_LABEL).changed()
+                && let Err(error) = self.set_conversion_disabled(ctx, hide_conversion)
+            {
+                self.report(error);
+            }
+            ui.weak(if self.conversion.running() {
+                "Hiding Conversion lets the current job finish."
+            } else {
+                "Page images and thumbnails stay in memory."
+            });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Startup fit");
@@ -2889,29 +2932,14 @@ impl ReaderApp {
                 }
             });
             ui.add_space(6.0);
-            if self.confirm_clear && !self.benchmark.is_open() {
-                ui.label("Delete saved library data and reading positions, and reset privacy settings?");
-                ui.horizontal(|ui| {
-                    if ui.button("Clear saved data").clicked() {
-                        if let Err(error) = self.clear_saved() {
-                            self.report(error);
-                        }
-                        self.confirm_clear = false;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.confirm_clear = false;
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.button("Done").clicked() {
-                        self.settings_open = false;
-                    }
-                    if !self.benchmark.is_open() && ui.button("Clear saved data…").clicked() {
-                        self.confirm_clear = true;
-                    }
-                });
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Done").clicked() {
+                    self.settings_open = false;
+                }
+                if !self.benchmark.is_open() && ui.button("Clear saved data…").clicked() {
+                    self.confirm_clear = true;
+                }
+            });
         });
         if modal.should_close() {
             self.settings_open = false;

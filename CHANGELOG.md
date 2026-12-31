@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.22
+
+- **Settings → Clear saved data** resets all preferences and clears the saved folder list and reading positions. It works even when LANReading cannot read `settings.json`. Your comics and Flatpak permissions stay unchanged.
+- **Hide conversion view** hides the Conversion tab. An active conversion keeps running.
+- Updated `thiserror` and `thiserror-impl` to 2.0.29.
+
 ## 1.0.21
 
 - Reader now uses only `reader.scaler` for the default downsampler. Settings files with a removed key trigger the usual settings error and stay untouched.
